@@ -172,7 +172,7 @@ impl Receiver {
                     Connection::HEARTBEAT_TIMEOUT_INTERVAL,
                     conn.receive_request().inspect_ok(|_| {
                         received_msg_successfully
-                            .store(true, atomic::Ordering::SeqCst);
+                            .store(true, atomic::Ordering::Release);
                     }),
                 )
                 .map_err(|_| Error::HeartbeatTimeout)
@@ -187,7 +187,8 @@ impl Receiver {
         });
         let peer_response_stream = peer_response_rx.map(|resp| {
             if resp.response.is_ok() {
-                received_msg_successfully.store(true, atomic::Ordering::SeqCst);
+                received_msg_successfully
+                    .store(true, atomic::Ordering::Release);
             }
             MailboxItem::PeerResponse(resp)
         });

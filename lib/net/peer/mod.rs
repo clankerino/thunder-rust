@@ -1,9 +1,9 @@
 use std::{
-    net::SocketAddr,
+    collections::HashMap,
     num::NonZeroUsize,
     sync::{
         Arc,
-        atomic::{self, AtomicBool},
+        atomic::{self, AtomicBool, AtomicU8},
     },
 };
 
@@ -11,24 +11,27 @@ use bitcoin::Work;
 use borsh::BorshSerialize;
 use futures::channel::mpsc;
 use quinn::{RecvStream, SendStream};
+use rand::rngs::ChaCha20Rng;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use thunder_types::authorization::BatchVerificationContext;
 use tokio::{spawn, task::JoinHandle, time::Duration};
+use uuid::Uuid;
 
 use crate::{
     archive::Archive,
+    net::CanonicalSocketAddr,
     state::State,
     types::{
-        AuthorizedTransaction, Hash, Tip, Version, hash,
+        AuthorizedTransaction, Hash, Network, Tip, Version, hash,
         net::{PeerConnectionStatus, ResolvedPeerAddress},
     },
-    util::ErrorChain,
+    util::{ErrorChain, WeakRoLock},
 };
 
 mod channel_pool;
-pub(crate) mod error;
-pub(crate) mod mailbox;
+pub(in crate::net) mod error;
+pub(in crate::net) mod mailbox;
 pub mod message;
 mod request_queue;
 mod task;
@@ -85,6 +88,13 @@ pub const MIN_PEER_VERSION: Version = Version {
     patch: 0,
 };
 
+/// Older peers close the connection on an unknown request discriminant.
+pub(in crate::net) const MIN_PEER_EXCHANGE_VERSION: Version = Version {
+    major: 0,
+    minor: 19,
+    patch: 5,
+};
+
 /// Unique identifier for a peer state
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
 #[repr(transparent)]
@@ -124,9 +134,12 @@ pub enum Info {
         err: ConnectionError,
         resolved_peer_addr: ResolvedPeerAddress,
     },
+    /// First heartbeat accepted by the peer state checks.
+    HeartbeatVerified,
     /// New tip ready (body and header exist in archive, BMM verified)
     NewTipReady(Tip),
     NewTransaction(AuthorizedTransaction),
+    PeerAnnounced(CanonicalSocketAddr),
     Response(Box<(ResponseMessage, Request)>),
 }
 
@@ -146,8 +159,8 @@ impl Connection {
 
     pub const MIN_READ_RESPONSE_TIMEOUT: Duration = Duration::from_secs(5);
 
-    pub fn addr(&self) -> SocketAddr {
-        self.inner.remote_address()
+    pub(in crate::net) fn addr(&self) -> CanonicalSocketAddr {
+        CanonicalSocketAddr::new(self.inner.remote_address())
     }
 
     /// Timeout for reading a full response from a peer, scaled to the maximum
@@ -277,8 +290,7 @@ impl Connection {
     async fn send_request(
         &self,
         request: &Request,
-    ) -> Result<ResponseResult, error::connection::SendRequest> {
-        let read_response_limit = request.read_response_limit();
+    ) -> Result<Option<ResponseResult>, error::connection::SendRequest> {
         let (mut send, recv) = self.inner.open_bi().await?;
         tracing::trace!(
             request = ?request,
@@ -296,6 +308,9 @@ impl Connection {
             }
         })?;
         send.finish()?;
+        let Some(read_response_limit) = request.read_response_limit() else {
+            return Ok(None);
+        };
         // Bound the wait for a response so an unresponsive peer that holds the
         // bi-stream open cannot pin the outbound request channel indefinitely.
         // The timeout scales with the maximum response size, so a large (up to
@@ -309,7 +324,7 @@ impl Connection {
             Ok(response) => response,
             Err(_elapsed) => Err(error::connection::Receive::Timeout.into()),
         };
-        Ok(response)
+        Ok(Some(response))
     }
 
     // Send a pre-serialized response, where the response does not include
@@ -364,98 +379,228 @@ impl Connection {
     }
 }
 
+pub(in crate::net) type ActivePeers =
+    HashMap<CanonicalSocketAddr, ConnectionHandle>;
+
 pub struct ConnectionContext {
-    pub env: sneed::Env<heed::WithoutTls>,
+    pub active_peers: WeakRoLock<ActivePeers>,
     pub archive: Archive,
     pub batch_verification_ctxt: BatchVerificationContext,
+    pub env: sneed::Env<heed::WithoutTls>,
     pub magic_bytes: message::MagicBytes,
+    pub network: Network,
     pub resolved_address: ResolvedPeerAddress,
     pub state: State,
 }
 
-/// Used to make `bool` representation explicit and unique
-#[repr(transparent)]
-struct StatusRepr(bool);
+/// Monotonic connection lifecycle and peer-exchange capability state.
+#[derive(
+    Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, strum::FromRepr,
+)]
+#[repr(u8)]
+pub(in crate::net) enum ConnectionStatus {
+    Connecting = 0,
+    Connected = 1,
+    ConnectedPeerExchange = 2,
+    ConnectedPeerListening = 3,
+}
 
-impl From<StatusRepr> for PeerConnectionStatus {
-    fn from(repr: StatusRepr) -> Self {
-        let StatusRepr(repr) = repr;
-        match repr {
-            false => Self::Connecting,
-            true => Self::Connected,
+impl ConnectionStatus {
+    pub(in crate::net) fn peer_is_listening(self) -> bool {
+        match self {
+            Self::Connecting
+            | Self::Connected
+            | Self::ConnectedPeerExchange => false,
+            Self::ConnectedPeerListening => true,
+        }
+    }
+
+    pub(in crate::net) fn supports_peer_exchange(self) -> bool {
+        match self {
+            Self::Connecting | Self::Connected => false,
+            Self::ConnectedPeerExchange | Self::ConnectedPeerListening => true,
         }
     }
 }
 
-impl From<PeerConnectionStatus> for StatusRepr {
-    fn from(status: PeerConnectionStatus) -> Self {
+impl From<ConnectionStatus> for PeerConnectionStatus {
+    fn from(status: ConnectionStatus) -> Self {
         match status {
-            PeerConnectionStatus::Connecting => Self(false),
-            PeerConnectionStatus::Connected => Self(true),
+            ConnectionStatus::Connecting => Self::Connecting,
+            ConnectionStatus::Connected
+            | ConnectionStatus::ConnectedPeerExchange
+            | ConnectionStatus::ConnectedPeerListening => Self::Connected,
         }
     }
 }
 
-/// Atomic representation of [`PeerConnectionStatus`]
+/// Atomic representation of [`ConnectionStatus`].
 #[repr(transparent)]
-pub(in crate::net) struct AtomicStatus {
-    atomic_repr: AtomicBool,
-}
+pub(in crate::net) struct AtomicStatus(AtomicU8);
 
 impl AtomicStatus {
     #[inline(always)]
-    fn load(&self, ordering: atomic::Ordering) -> StatusRepr {
-        StatusRepr(self.atomic_repr.load(ordering))
+    fn new(status: ConnectionStatus) -> Self {
+        Self(AtomicU8::new(status as u8))
     }
 
     #[inline(always)]
-    fn store(&self, repr: StatusRepr, ordering: atomic::Ordering) {
-        self.atomic_repr.store(repr.0, ordering)
+    pub(in crate::net) fn load(&self) -> ConnectionStatus {
+        ConnectionStatus::from_repr(self.0.load(atomic::Ordering::Acquire))
+            .expect("AtomicStatus always stores a valid ConnectionStatus")
+    }
+
+    /// Upgrade to at least `status` without downgrading.
+    /// Returns the previous state.
+    #[inline(always)]
+    pub(in crate::net) fn upgrade(
+        &self,
+        status: ConnectionStatus,
+    ) -> ConnectionStatus {
+        ConnectionStatus::from_repr(
+            self.0.fetch_max(status as u8, atomic::Ordering::AcqRel),
+        )
+        .expect("AtomicStatus always stores a valid ConnectionStatus")
     }
 }
 
-impl<T> From<T> for AtomicStatus
-where
-    StatusRepr: From<T>,
-{
-    #[inline(always)]
-    fn from(value: T) -> Self {
-        let StatusRepr(repr) = value.into();
+/// Identifies a specific connection instance to a canonical peer address.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub(in crate::net) struct ConnectionKey {
+    pub addr: CanonicalSocketAddr,
+    pub id: Uuid,
+}
+
+impl ConnectionKey {
+    pub(in crate::net) fn new(addr: CanonicalSocketAddr) -> Self {
         Self {
-            atomic_repr: AtomicBool::new(repr),
+            addr,
+            id: Uuid::now_v7(),
         }
     }
+}
+
+impl std::fmt::Display for ConnectionKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} ({})", self.addr, self.id)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(in crate::net) enum DialAttempt {
+    Initial,
+    Reconnect,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(in crate::net) enum DialSource {
+    Discovered,
+    Known { attempt: DialAttempt },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(in crate::net) enum ConnectionDirection {
+    Inbound,
+    Outbound { source: DialSource },
 }
 
 /// Connection killed on drop
 pub struct ConnectionHandle {
     task: JoinHandle<()>,
+    pub(in crate::net) direction: ConnectionDirection,
+    /// `true` once the first heartbeat passes peer state checks.
+    pub(in crate::net) heartbeat_verified: Arc<AtomicBool>,
+    pub(in crate::net) id: Uuid,
     /// Indicates that at least one message has been received successfully
     pub(in crate::net) received_msg_successfully: Arc<AtomicBool>,
-    /// Atomic representation of [`PeerConnectionStatus`]
+    /// Atomic representation of [`ConnectionStatus`]
     pub(in crate::net) status: Arc<AtomicStatus>,
-    /// `true` if this node dialed the peer, `false` if the peer connected
-    /// to this node
-    outbound: bool,
     /// Push messages from connection task / net task / node
     pub internal_message_tx: mpsc::UnboundedSender<InternalMessage>,
 }
 
 impl ConnectionHandle {
     pub fn connection_status(&self) -> PeerConnectionStatus {
-        self.status.load(atomic::Ordering::SeqCst).into()
+        self.status.load().into()
+    }
+
+    pub(in crate::net) fn heartbeat_verified(&self) -> bool {
+        self.heartbeat_verified.load(atomic::Ordering::Acquire)
     }
 
     /// Indicates that at least one message has been received successfully
     pub fn received_msg_successfully(&self) -> bool {
         self.received_msg_successfully
-            .load(atomic::Ordering::SeqCst)
+            .load(atomic::Ordering::Acquire)
+    }
+
+    pub(in crate::net) fn supports_peer_exchange(&self) -> bool {
+        self.status.load().supports_peer_exchange()
     }
 
     /// `true` if this node dialed the peer, `false` if the peer connected
     /// to this node
     pub fn is_outbound(&self) -> bool {
-        self.outbound
+        match self.direction {
+            ConnectionDirection::Inbound => false,
+            ConnectionDirection::Outbound { .. } => true,
+        }
+    }
+
+    pub(in crate::net) fn is_verified_listening_inbound(&self) -> bool {
+        match self.direction {
+            ConnectionDirection::Inbound => {
+                self.heartbeat_verified()
+                    && self.status.load().peer_is_listening()
+            }
+            ConnectionDirection::Outbound { .. } => false,
+        }
+    }
+
+    pub(in crate::net) fn is_verified_outbound(&self) -> bool {
+        match self.direction {
+            ConnectionDirection::Inbound => false,
+            ConnectionDirection::Outbound { .. } => self.heartbeat_verified(),
+        }
+    }
+
+    pub(in crate::net) fn is_connecting_discovered_outbound(&self) -> bool {
+        match self.direction {
+            ConnectionDirection::Inbound
+            | ConnectionDirection::Outbound {
+                source: DialSource::Known { .. },
+            } => false,
+            ConnectionDirection::Outbound {
+                source: DialSource::Discovered,
+            } => match self.connection_status() {
+                PeerConnectionStatus::Connecting => true,
+                PeerConnectionStatus::Connected => false,
+            },
+        }
+    }
+
+    pub(in crate::net) fn is_discovered_outbound(&self) -> bool {
+        match self.direction {
+            ConnectionDirection::Inbound
+            | ConnectionDirection::Outbound {
+                source: DialSource::Known { .. },
+            } => false,
+            ConnectionDirection::Outbound {
+                source: DialSource::Discovered,
+            } => true,
+        }
+    }
+
+    pub(in crate::net) fn eligible_for_reconnect(&self) -> bool {
+        match self.direction {
+            ConnectionDirection::Inbound
+            | ConnectionDirection::Outbound {
+                source: DialSource::Discovered,
+            } => false,
+            ConnectionDirection::Outbound {
+                source: DialSource::Known { .. },
+            } => true,
+        }
     }
 }
 
@@ -467,27 +612,36 @@ impl Drop for ConnectionHandle {
 
 /// Handle an existing connection
 pub fn handle(
+    id: Uuid,
     ctxt: ConnectionContext,
     connection: Connection,
+    rng: ChaCha20Rng,
 ) -> (ConnectionHandle, mpsc::UnboundedReceiver<Info>) {
     let addr = connection.addr();
 
     let (info_tx, info_rx) = mpsc::unbounded();
     let (mailbox_tx, mailbox_rx) = mailbox::new();
     let internal_message_tx = mailbox_tx.internal_message_tx.clone();
+    let heartbeat_verified = Arc::new(AtomicBool::new(false));
     let received_msg_successfully = Arc::new(AtomicBool::new(false));
+    let status = Arc::new(AtomicStatus::new(ConnectionStatus::Connected));
     let resolved_addr = ctxt.resolved_address.clone();
     let connection_task = {
+        let heartbeat_verified = heartbeat_verified.clone();
         let info_tx = info_tx.clone();
         let received_msg_successfully = received_msg_successfully.clone();
+        let status = status.clone();
         move || async move {
             let connection_task = ConnectionTask {
                 connection,
                 ctxt,
+                heartbeat_verified,
                 info_tx,
                 mailbox_rx,
                 mailbox_tx,
                 received_msg_successfully,
+                rng,
+                status,
             };
             connection_task.run().await
         }
@@ -512,29 +666,34 @@ pub fn handle(
             }
         }
     });
-    let status = PeerConnectionStatus::Connected;
     let connection_handle = ConnectionHandle {
         task,
+        direction: ConnectionDirection::Inbound,
+        heartbeat_verified,
+        id,
         received_msg_successfully,
-        status: Arc::new(AtomicStatus::from(status)),
-        outbound: false,
+        status,
         internal_message_tx,
     };
     (connection_handle, info_rx)
 }
 
 pub fn connect(
+    id: Uuid,
     connecting: quinn::Connecting,
     ctxt: ConnectionContext,
+    source: DialSource,
+    rng: ChaCha20Rng,
 ) -> (ConnectionHandle, mpsc::UnboundedReceiver<Info>) {
-    let connection_status = PeerConnectionStatus::Connecting;
-    let status = Arc::new(AtomicStatus::from(connection_status));
+    let status = Arc::new(AtomicStatus::new(ConnectionStatus::Connecting));
+    let heartbeat_verified = Arc::new(AtomicBool::new(false));
     let received_msg_successfully = Arc::new(AtomicBool::new(false));
     let (info_tx, info_rx) = mpsc::unbounded();
     let (mailbox_tx, mailbox_rx) = mailbox::new();
     let internal_message_tx = mailbox_tx.internal_message_tx.clone();
     let resolved_address = ctxt.resolved_address.clone();
     let connection_task = {
+        let heartbeat_verified = heartbeat_verified.clone();
         let received_msg_successfully = received_msg_successfully.clone();
         let status = status.clone();
         let info_tx = info_tx.clone();
@@ -542,18 +701,19 @@ pub fn connect(
             let connection =
                 Connection::from_connecting(connecting, ctxt.magic_bytes)
                     .await?;
-            status.store(
-                PeerConnectionStatus::Connected.into(),
-                atomic::Ordering::SeqCst,
-            );
+            let _prev: ConnectionStatus =
+                status.upgrade(ConnectionStatus::Connected);
 
             let connection_task = ConnectionTask {
                 connection,
                 ctxt,
+                heartbeat_verified,
                 info_tx,
                 mailbox_rx,
                 mailbox_tx,
                 received_msg_successfully,
+                rng,
+                status,
             };
             connection_task.run().await
         }
@@ -574,9 +734,11 @@ pub fn connect(
     });
     let connection_handle = ConnectionHandle {
         task,
+        direction: ConnectionDirection::Outbound { source },
+        heartbeat_verified,
+        id,
         received_msg_successfully,
         status,
-        outbound: true,
         internal_message_tx,
     };
     (connection_handle, info_rx)

@@ -119,10 +119,7 @@ pub mod net_task {
         MemPool(#[from] mempool::Error),
         #[error("Net error")]
         #[fatal(true)]
-        Net(#[from] Box<net::Error>),
-        #[error("peer info stream closed")]
-        #[fatal(true)]
-        PeerInfoRxClosed,
+        Net(#[from] Box<net::error::FatalError>),
         #[error("Receive reorg result cancelled (oneshot)")]
         #[fatal(true)]
         ReceiveReorgResultOneshot(#[source] oneshot::Canceled),
@@ -137,8 +134,8 @@ pub mod net_task {
         State(#[from] state::Error),
     }
 
-    impl From<net::Error> for Error {
-        fn from(err: net::Error) -> Self {
+    impl From<net::error::FatalError> for Error {
+        fn from(err: net::error::FatalError) -> Self {
             Self::Net(Box::new(err))
         }
     }

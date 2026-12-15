@@ -1,4 +1,4 @@
-use std::{marker::PhantomData, time::Duration};
+use std::{marker::PhantomData, net::SocketAddr, time::Duration};
 
 use clap::{Parser, Subcommand};
 use http::HeaderMap;
@@ -76,6 +76,9 @@ pub enum Command {
         #[arg(long)]
         mainchain_fee_sats: u64,
     },
+    /// Disconnect an active peer connection without modifying `known_peers`
+    /// or `verified_peers`.
+    DisconnectPeer { addr: SocketAddr },
     /// Format a deposit address
     FormatDepositAddress { address: Address },
     /// Delete peer from known_peers DB.
@@ -254,6 +257,10 @@ where
                 )
                 .await?;
             format!("{txid}")
+        }
+        Command::DisconnectPeer { addr } => {
+            let () = rpc_client.disconnect_peer(addr).await?;
+            String::default()
         }
         Command::FormatDepositAddress { address } => {
             rpc_client.format_deposit_address(address).await?

@@ -1,0 +1,326 @@
+//! Requests received on a peer connection.
+
+use std::{
+    collections::HashSet,
+    sync::{Arc, atomic},
+    time::Instant,
+};
+
+use fallible_iterator::FallibleIterator;
+use quinn::SendStream;
+use sneed::EnvError;
+
+use crate::{
+    archive,
+    net::{
+        CanonicalSocketAddr,
+        peer::{
+            AtomicStatus, Connection, ConnectionStatus, Info,
+            MIN_PEER_EXCHANGE_VERSION, PeerState, Request,
+            error::{self, Error, blocking_task},
+            mailbox::ForwardResponseItem,
+            message::{self, GetPeersRequest, RequestMessage, ResponseMessage},
+            request_queue,
+            task::{DirectionalTaskState, TaskRunner, check_peer_version},
+        },
+        peer_exchange::select_peers,
+    },
+    types::{AuthorizedTransaction, Block, BlockHash, Header},
+};
+
+fn upgrade_peer_exchange_status(
+    status: &AtomicStatus,
+    new_status: ConnectionStatus,
+    is_outbound: bool,
+    request_queue: &request_queue::Sender,
+) -> Result<(), error::request_queue::SendRequest> {
+    let prev = status.upgrade(new_status);
+    if !prev.supports_peer_exchange() && is_outbound {
+        let _: bool = request_queue.send_request(Request::AnnounceListening)?;
+        let _: bool = request_queue.send_request(GetPeersRequest.into())?;
+    }
+    Ok(())
+}
+
+impl TaskRunner {
+    fn is_outbound(&self) -> bool {
+        match self.state.directional_state {
+            DirectionalTaskState::Inbound { .. } => false,
+            DirectionalTaskState::Outbound => true,
+        }
+    }
+
+    async fn handle_get_block(
+        &self,
+        response_tx: SendStream,
+        block_hash: BlockHash,
+    ) -> Result<(), Error> {
+        let (header, body) = {
+            let rotxn = self.ctxt.env.read_txn().map_err(EnvError::from)?;
+            let header =
+                self.ctxt.archive.try_get_header(&rotxn, block_hash)?;
+            let body = self.ctxt.archive.try_get_body(&rotxn, block_hash)?;
+            (header, body)
+        };
+        let resp = match (header, body) {
+            (Some(header), Some(body)) => {
+                ResponseMessage::Block(Box::new(Block { header, body }))
+            }
+            (_, _) => ResponseMessage::NoBlock { block_hash },
+        };
+        let () =
+            Connection::send_response(self.ctxt.magic_bytes, response_tx, resp)
+                .await?;
+        Ok(())
+    }
+
+    fn handle_get_headers(
+        &self,
+        response_tx: SendStream,
+        start: HashSet<BlockHash>,
+        end: BlockHash,
+    ) {
+        let env = self.ctxt.env.clone();
+        let archive = self.ctxt.archive.clone();
+        let _abort_handle: Option<tokio::task::AbortHandle> = self
+            .mailbox_tx
+            .forward_response_spawner
+            .spawn_blocking(move || {
+                let response = {
+                    let rotxn = env.read_txn()?;
+                    if archive.try_get_header(&rotxn, end)?.is_some() {
+                        let mut headers: Vec<Header> = archive
+                            .ancestor_headers(&rotxn, end)
+                            .take_while(|(block_hash, _)| {
+                                Ok(!start.contains(block_hash))
+                            })
+                            .map(|(_, header)| Ok(header))
+                            .collect()?;
+                        headers.reverse();
+                        ResponseMessage::Headers(headers)
+                    } else {
+                        ResponseMessage::NoHeader { block_hash: end }
+                    }
+                };
+                let serialized_response = bincode::serialize(&response)?;
+                Ok(ForwardResponseItem {
+                    serialized_response,
+                    response_tx,
+                })
+            });
+    }
+
+    async fn handle_get_peers(
+        &mut self,
+        response_tx: SendStream,
+    ) -> Result<(), Error> {
+        let peers = match self.ctxt.active_peers.upgrade() {
+            Some(active_peers) => {
+                let active_peers_read = active_peers.read();
+                select_peers(
+                    &active_peers_read,
+                    self.ctxt.network,
+                    self.peer_addr,
+                    &mut self.rng,
+                )
+            }
+            None => Vec::new(),
+        };
+        let () = Connection::send_response(
+            self.ctxt.magic_bytes,
+            response_tx,
+            ResponseMessage::Peers(peers),
+        )
+        .await?;
+        Ok(())
+    }
+
+    fn handle_heartbeat(
+        &mut self,
+        new_peer_state: PeerState,
+    ) -> Result<(), Error> {
+        let () = check_peer_version(new_peer_state.version)?;
+        let is_first_heartbeat = self.state.peer_state.is_none();
+        let state_changed = {
+            let rotxn = self.ctxt.env.read_txn().map_err(EnvError::from)?;
+            self.state.handle_peer_state(
+                &rotxn,
+                &self.ctxt.archive,
+                new_peer_state,
+            )?
+        };
+        if !state_changed {
+            return Ok(());
+        }
+        let is_outbound = self.is_outbound();
+        let ctxt = Arc::clone(&self.ctxt);
+        let heartbeat_verified = Arc::clone(&self.heartbeat_verified);
+        let info_tx = self.info_tx.clone();
+        let request_queue = self.mailbox_tx.request_tx.clone();
+        let status = Arc::clone(&self.status);
+        self.mailbox_tx
+            .blocking_task_queue_tx
+            .unbounded_send(Box::new(move || {
+                let () = Self::handle_peer_state(
+                    &ctxt,
+                    &info_tx,
+                    &request_queue,
+                    &new_peer_state,
+                )?;
+                if new_peer_state.version >= MIN_PEER_EXCHANGE_VERSION {
+                    let () = upgrade_peer_exchange_status(
+                        &status,
+                        ConnectionStatus::ConnectedPeerExchange,
+                        is_outbound,
+                        &request_queue,
+                    )?;
+                }
+                if is_first_heartbeat {
+                    heartbeat_verified.store(true, atomic::Ordering::Release);
+                    info_tx
+                        .unbounded_send(Info::HeartbeatVerified)
+                        .map_err(|_| blocking_task::TaskError::SendInfo)?;
+                }
+                Ok(())
+            }))
+            .map_err(|_| Error::SendBlockingTask)
+    }
+
+    async fn handle_push_tx(
+        &self,
+        response_tx: SendStream,
+        tx: AuthorizedTransaction,
+    ) -> Result<(), Error> {
+        let txid = tx.transaction.txid();
+        let validate_tx_result = {
+            let rotxn = self.ctxt.env.read_txn().map_err(EnvError::from)?;
+            let main_tip = self
+                .ctxt
+                .archive
+                .side_tips()
+                .get_mainchain_tip(&rotxn)
+                .map_err(archive::Error::from)?;
+            let main_tip_height = self
+                .ctxt
+                .archive
+                .get_main_height(&rotxn, main_tip.block_hash())?;
+            self.ctxt.state.validate_transaction(
+                &rotxn,
+                &self.ctxt.batch_verification_ctxt,
+                main_tip_height,
+                &tx,
+            )
+        };
+        match validate_tx_result {
+            Err(err) => {
+                let () = Connection::send_response(
+                    self.ctxt.magic_bytes,
+                    response_tx,
+                    ResponseMessage::TransactionRejected(txid),
+                )
+                .await?;
+                Err(Error::from(err))
+            }
+            Ok(_fee) => {
+                let () = Connection::send_response(
+                    self.ctxt.magic_bytes,
+                    response_tx,
+                    ResponseMessage::TransactionAccepted(txid),
+                )
+                .await?;
+                self.info_tx
+                    .unbounded_send(Info::NewTransaction(tx))
+                    .map_err(|_| Error::SendInfo)?;
+                Ok(())
+            }
+        }
+    }
+
+    pub(in crate::net::peer::task) async fn handle_peer_request(
+        &mut self,
+        response_tx: SendStream,
+        request_msg: RequestMessage,
+    ) -> Result<(), Error> {
+        match request_msg {
+            RequestMessage::Heartbeat(heartbeat) => {
+                self.handle_heartbeat(heartbeat.0)
+            }
+            RequestMessage::Request(Request::AnnounceListening) => {
+                let () = upgrade_peer_exchange_status(
+                    &self.status,
+                    ConnectionStatus::ConnectedPeerListening,
+                    self.is_outbound(),
+                    &self.mailbox_tx.request_tx,
+                )?;
+                Ok(())
+            }
+            RequestMessage::Request(Request::AnnouncePeer(addr)) => {
+                let () = upgrade_peer_exchange_status(
+                    &self.status,
+                    ConnectionStatus::ConnectedPeerExchange,
+                    self.is_outbound(),
+                    &self.mailbox_tx.request_tx,
+                )?;
+                let addr = CanonicalSocketAddr::new(addr);
+                if self.heartbeat_verified.load(atomic::Ordering::Acquire)
+                    && self
+                        .state
+                        .incoming_announcement_limiter
+                        .try_allow(addr, Instant::now())
+                {
+                    self.info_tx
+                        .unbounded_send(Info::PeerAnnounced(addr))
+                        .map_err(|_| Error::SendInfo)?;
+                }
+                Ok(())
+            }
+            RequestMessage::Request(Request::GetBlock(
+                message::GetBlockRequest {
+                    block_hash,
+                    descendant_tip: _,
+                    ancestor: _,
+                    peer_state_id: _,
+                },
+            )) => self.handle_get_block(response_tx, block_hash).await,
+            RequestMessage::Request(Request::GetHeaders(
+                message::GetHeadersRequest {
+                    start,
+                    end,
+                    height: _,
+                    peer_state_id: _,
+                },
+            )) => {
+                let () = self.handle_get_headers(response_tx, start, end);
+                Ok(())
+            }
+            RequestMessage::Request(Request::GetPeers(_)) => {
+                let () = upgrade_peer_exchange_status(
+                    &self.status,
+                    ConnectionStatus::ConnectedPeerExchange,
+                    self.is_outbound(),
+                    &self.mailbox_tx.request_tx,
+                )?;
+                match &mut self.state.directional_state {
+                    DirectionalTaskState::Inbound {
+                        can_serve_get_peers: can_serve @ true,
+                    } => {
+                        *can_serve = false;
+                        self.handle_get_peers(response_tx).await
+                    }
+                    DirectionalTaskState::Inbound {
+                        can_serve_get_peers: false,
+                    }
+                    | DirectionalTaskState::Outbound => {
+                        // Dropping response_tx closes the stream so the
+                        // requester sees EOF.
+                        tracing::debug!("ignoring unexpected GetPeers request");
+                        Ok(())
+                    }
+                }
+            }
+            RequestMessage::Request(Request::PushTransaction(
+                message::PushTransactionRequest { transaction },
+            )) => self.handle_push_tx(response_tx, transaction).await,
+        }
+    }
+}

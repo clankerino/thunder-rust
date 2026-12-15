@@ -22,7 +22,7 @@ pub mod open_api {
 }
 
 pub mod node {
-    use std::collections::HashSet;
+    use std::{collections::HashSet, net::SocketAddr};
 
     use jsonrpsee::{core::RpcResult, proc_macros::rpc};
     use l2l_openapi::open_api;
@@ -46,6 +46,17 @@ pub mod node {
         /// Connect to a peer
         #[method(name = "connect_peer")]
         async fn connect_peer(&self, addr: PeerAddress) -> RpcResult<()>;
+
+        /// Disconnect an active peer connection without modifying `known_peers`
+        /// or `verified_peers`.
+        #[method(name = "disconnect_peer")]
+        async fn disconnect_peer(
+            &self,
+            #[open_api_method_arg(schema(
+                PartialSchema = "schema::SocketAddr"
+            ))]
+            addr: SocketAddr,
+        ) -> RpcResult<()>;
 
         /// Delete peer from known_peers DB.
         /// Connections to the peer are not terminated.

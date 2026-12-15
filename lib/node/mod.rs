@@ -16,7 +16,7 @@ use tonic::transport::Channel;
 use crate::{
     archive::{self, Archive},
     mempool::{self, MemPool},
-    net::{DialKnownPeersHandle, Net},
+    net::Net,
     state::{self, State},
     types::{
         Accumulator, Address, AmountOverflowError, AmountUnderflowError,
@@ -118,7 +118,6 @@ where
 /// Handles for spawned tasks / task sets
 #[derive(Clone)]
 struct TaskHandles {
-    _dial_known_peers: Arc<DialKnownPeersHandle>,
     mainchain: MainchainTaskHandle,
     net: NetTaskHandle,
 }
@@ -217,13 +216,13 @@ where
                 fatal_error_tx.clone(),
             );
         let batch_verification_ctxt = BatchVerificationContext::new(rng);
-        let (net, peer_info_rx, dial_known_peers_handle) = Net::new(
-            runtime.handle(),
+        let (net, net_driver) = Net::new(
             &env,
             archive.clone(),
             batch_verification_ctxt,
             magic_bytes_override,
             network,
+            rng,
             state.clone(),
             bind_addr,
             add_peers,
@@ -233,16 +232,15 @@ where
             runtime,
             env.clone(),
             archive.clone(),
+            batch_verification_ctxt,
             mainchain_task_event_rx,
             mempool.clone(),
             net.clone(),
-            peer_info_rx,
-            rng,
+            net_driver,
             state.clone(),
             fatal_error_tx,
         );
         let task_handles = TaskHandles {
-            _dial_known_peers: Arc::new(dial_known_peers_handle),
             mainchain: mainchain_task_handle,
             net: net_task_handle,
         };
@@ -759,14 +757,19 @@ where
 
     pub fn connect_peer(&self, addr: ResolvedPeerAddress) -> Result<(), Error> {
         let peer_addr = addr.as_peer_address().to_owned();
-        let () =
-            self.net
-                .connect_peer(self.env.clone(), addr)
-                .map_err(|err| crate::net::Error::ConnectPeer {
-                    peer_addr,
-                    source: err,
-                })?;
+        let rwtxn = self.env.write_txn().map_err(EnvError::from)?;
+        let () = self
+            .net
+            .connect_peer(rwtxn, self.env.clone(), addr)
+            .map_err(|source| crate::net::Error::ConnectPeer {
+                peer_addr,
+                source,
+            })?;
         Ok(())
+    }
+
+    pub fn disconnect_peer(&self, addr: SocketAddr) -> bool {
+        self.net.disconnect_peer(addr)
     }
 
     pub fn forget_peer(&self, addr: &PeerAddress) -> Result<bool, Error> {

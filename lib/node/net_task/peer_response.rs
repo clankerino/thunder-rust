@@ -15,6 +15,14 @@ use crate::{
     types::{Block, BmmResult, Header, Tip},
 };
 
+fn disconnect_invalid_responder(
+    ctxt: &NetTaskContext,
+    addr: SocketAddr,
+) -> Result<(), Error> {
+    let () = ctxt.net.disconnect_invalid_peer(&ctxt.env, addr)?;
+    Ok(())
+}
+
 fn notify_descendant_tip_sources(
     ctxt: &NetTaskContext,
     rotxn: &RoTxn,
@@ -195,8 +203,7 @@ fn handle_block_response(
             ?resp,
             "Invalid response from peer; unexpected block hash"
         );
-        let () = ctxt.net.remove_active_peer(addr);
-        return Ok(());
+        return disconnect_invalid_responder(ctxt, addr);
     }
     {
         let mut rwtxn = ctxt.env.write_txn().map_err(EnvError::from)?;
@@ -276,14 +283,12 @@ fn handle_headers_response(
     // check that the end header is as requested
     let Some(end_header) = headers.last() else {
         tracing::warn!(%addr, ?req, "Invalid response from peer; missing end header");
-        let () = ctxt.net.remove_active_peer(addr);
-        return Ok(());
+        return disconnect_invalid_responder(ctxt, addr);
     };
     let end_header_hash = end_header.hash();
     if end_header_hash != end {
         tracing::warn!(%addr, ?req, ?end_header,"Invalid response from peer; unexpected end header");
-        let () = ctxt.net.remove_active_peer(addr);
-        return Ok(());
+        return disconnect_invalid_responder(ctxt, addr);
     }
     // Must be at least one header due to previous check
     let start_hash = headers.first().unwrap().prev_side_hash;
@@ -292,8 +297,7 @@ fn handle_headers_response(
         && !req.start.contains(&start_hash)
     {
         tracing::warn!(%addr, ?req, %start_hash, "Invalid response from peer; invalid start hash");
-        let () = ctxt.net.remove_active_peer(addr);
-        return Ok(());
+        return disconnect_invalid_responder(ctxt, addr);
     }
     // check that the end header height is as expected
     {
@@ -309,8 +313,7 @@ fn handle_headers_response(
         };
         if end_height != height {
             tracing::warn!(%addr, ?req, ?start_hash, "Invalid response from peer; invalid end height");
-            let () = ctxt.net.remove_active_peer(addr);
-            return Ok(());
+            return disconnect_invalid_responder(ctxt, addr);
         }
     }
     // check that headers are sequential based on prev_side_hash,
@@ -321,13 +324,11 @@ fn handle_headers_response(
         for header in &headers {
             if header.prev_side_hash != prev_side_hash {
                 tracing::warn!(%addr, ?req, ?headers,"Invalid response from peer; non-sequential headers");
-                let () = ctxt.net.remove_active_peer(addr);
-                return Ok(());
+                return disconnect_invalid_responder(ctxt, addr);
             }
             if ctxt.archive.invalidated_block(&rotxn, &header.hash())? {
                 tracing::warn!(%addr, ?req, ?headers,"Invalid response from peer; invalidated block header");
-                let () = ctxt.net.remove_active_peer(addr);
-                return Ok(());
+                return disconnect_invalid_responder(ctxt, addr);
             }
             prev_side_hash = Some(header.hash());
         }
@@ -410,15 +411,17 @@ pub(in crate::node::net_task) fn handle(
             PeerResponse::TransactionRejected(_),
         ) => Ok(()),
         (
-            req @ (PeerRequest::GetBlock { .. }
-            | PeerRequest::GetHeaders { .. }
-            | PeerRequest::PushTransaction { .. }),
+            req @ (PeerRequest::AnnounceListening
+            | PeerRequest::AnnouncePeer(_)
+            | PeerRequest::GetBlock(_)
+            | PeerRequest::GetHeaders(_)
+            | PeerRequest::GetPeers(_)
+            | PeerRequest::PushTransaction(_)),
             resp,
         ) => {
             // Invalid response
             tracing::warn!(%addr, ?req, ?resp,"Invalid response from peer");
-            let () = ctxt.net.remove_active_peer(addr);
-            Ok(())
+            disconnect_invalid_responder(ctxt, addr)
         }
     }
 }

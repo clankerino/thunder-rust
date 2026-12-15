@@ -90,6 +90,11 @@ impl rpc_api::node::PrivateRpcServer for RpcServerImpl<true> {
             .map_err(custom_err)
     }
 
+    async fn disconnect_peer(&self, addr: SocketAddr) -> RpcResult<()> {
+        let _disconnected: bool = self.app.node.disconnect_peer(addr);
+        Ok(())
+    }
+
     async fn forget_peer(&self, addr: PeerAddress) -> RpcResult<()> {
         match self.app.node.forget_peer(&addr) {
             Ok(_) => Ok(()),
