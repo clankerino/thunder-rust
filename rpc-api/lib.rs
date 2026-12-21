@@ -29,9 +29,9 @@ pub mod node {
     use serde::{Deserialize, Serialize};
     use thunder_types::{
         Address, Authorization, Authorized, Block, BlockHash, Body, Header,
-        InPoint, M6id, MerkleRoot, OutPoint, Output, OutputContent,
-        PointedOutput, SpentOutput, Transaction, Txid, WithdrawalBundle,
-        WithdrawalBundleStatus,
+        InPoint, M6id, MerkleRoot, NonZeroBitcoinBlockHash, OutPoint, Output,
+        OutputContent, PointedOutput, SpentOutput, Transaction, Txid,
+        WithdrawalBundle, WithdrawalBundleStatus,
         net::{Peer, PeerAddress, PeerConnectionStatus},
         state::WithdrawalBundleInfo,
     };
@@ -348,6 +348,16 @@ pub mod node {
         async fn get_best_sidechain_block_hash(
             &self,
         ) -> RpcResult<Option<thunder_types::BlockHash>>;
+
+        /// Get the synced mainchain tip block hash, if mainchain sync has
+        /// completed
+        #[open_api_method(output_schema(
+            PartialSchema = "schema::Optional<schema::BitcoinBlockHash>"
+        ))]
+        #[method(name = "get_mainchain_tip")]
+        async fn get_mainchain_tip(
+            &self,
+        ) -> RpcResult<Option<NonZeroBitcoinBlockHash>>;
 
         /// Get stxos for addresses
         #[method(name = "get_stxos")]

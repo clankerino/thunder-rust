@@ -16,6 +16,10 @@ pub mod mainchain_task {
         types::{NonZeroBitcoinBlockHash, proto},
     };
 
+    #[derive(Debug, Error)]
+    #[error("mainchain not synced")]
+    pub(in crate::node) struct NotSynced;
+
     /// Error included in a response
     #[derive(Debug, Error)]
     pub enum RequestAncestorInfos {
@@ -164,6 +168,8 @@ pub enum Error {
     Io(#[from] std::io::Error),
     #[error("error requesting mainchain ancestors")]
     MainchainAncestors(#[source] mainchain_task::Response),
+    #[error("mainchain not synced")]
+    MainchainNotSynced,
     #[error("mempool error")]
     MemPool(#[from] mempool::Error),
     #[error("net error")]
@@ -180,6 +186,12 @@ pub enum Error {
     State(#[source] Box<state::Error>),
     #[error("Utreexo error: {0}")]
     Utreexo(String),
+}
+
+impl From<mainchain_task::NotSynced> for Error {
+    fn from(_: mainchain_task::NotSynced) -> Self {
+        Self::MainchainNotSynced
+    }
 }
 
 impl From<net::Error> for Error {

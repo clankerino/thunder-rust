@@ -106,6 +106,8 @@ pub enum Command {
     GetBmmInclusions {
         block_hash: thunder_types::BlockHash,
     },
+    /// Get the synced mainchain tip block hash, if mainchain sync has completed
+    GetMainchainTip,
     /// Get a new address
     GetNewAddress,
     /// Get stxos for addresses
@@ -269,6 +271,7 @@ where
             rpc_client.forget_peer(addr).await?;
             String::default()
         }
+        Command::GenerateMnemonic => rpc_client.generate_mnemonic().await?,
         Command::GetBestMainchainBlockHash => {
             let block_hash = rpc_client.get_best_mainchain_block_hash().await?;
             serde_json::to_string_pretty(&block_hash)?
@@ -305,7 +308,10 @@ where
                 rpc_client.get_bmm_inclusions(block_hash).await?;
             serde_json::to_string_pretty(&bmm_inclusions)?
         }
-        Command::GenerateMnemonic => rpc_client.generate_mnemonic().await?,
+        Command::GetMainchainTip => {
+            let block_hash = rpc_client.get_mainchain_tip().await?;
+            serde_json::to_string_pretty(&block_hash)?
+        }
         Command::GetNewAddress => {
             let address = rpc_client.get_new_address().await?;
             format!("{address}")

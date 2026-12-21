@@ -17,6 +17,7 @@ use futures::{
 use sneed::{EnvError, RwTxn, RwTxnError};
 use tokio::{
     spawn,
+    sync::{OwnedRwLockWriteGuard, RwLock, RwLockReadGuard},
     task::{self, JoinHandle},
 };
 
@@ -41,14 +42,14 @@ use crate::{
 
 /// Request data from the mainchain node
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub(super) enum Request {
+pub(in crate::node) enum Request {
     /// Request missing mainchain ancestor header/infos
     AncestorInfos(NonZeroBitcoinBlockHash),
 }
 
 /// Response indicating that a request has been fulfilled
 #[derive(Debug)]
-pub(super) enum Response {
+pub(in crate::node) enum Response {
     /// Response bool indicates if the requested header was available
     AncestorInfos(Result<bool, error::Response>),
 }
@@ -59,12 +60,24 @@ struct ContextMut<'a, Transport> {
     mainchain: &'a mut ValidatorClient<Transport>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SyncStatus {
+    NotSynced,
+    Synced,
+}
+
+#[repr(transparent)]
+pub(in crate::node) struct SyncGuard<'a> {
+    _guard: RwLockReadGuard<'a, SyncStatus>,
+}
+
 struct MainchainTask<Transport = tonic::transport::Channel> {
-    env: sneed::Env<heed::WithoutTls>,
     archive: Archive,
+    env: sneed::Env<heed::WithoutTls>,
+    event_tx: UnboundedSender<MainchainBlockEvent>,
+    initial_sync_guard: OwnedRwLockWriteGuard<SyncStatus>,
     mainchain: ValidatorClient<Transport>,
     request_rx: UnboundedReceiver<(Request, oneshot::Sender<Response>)>,
-    event_tx: UnboundedSender<MainchainBlockEvent>,
 }
 
 impl<Transport> MainchainTask<Transport>
@@ -474,6 +487,7 @@ where
     }
 
     async fn run(mut self) -> Result<(), Error> {
+        let mut initial_sync_guard = self.initial_sync_guard;
         let (best_main_tip, block_event_stream) =
             Self::subscribe_block_events(&mut self.mainchain).await?;
         if !Self::request_ancestor_infos(
@@ -509,6 +523,8 @@ where
                 source: Box::new(err),
             })?;
         }
+        *initial_sync_guard = SyncStatus::Synced;
+        drop(initial_sync_guard);
         enum MailboxItem {
             BlockEvent(proto::mainchain::Event),
             Request {
@@ -559,9 +575,10 @@ where
 /// Handle to the task to communicate with mainchain node.
 /// Task is aborted on drop.
 #[derive(Clone)]
-pub(super) struct MainchainTaskHandle {
-    task: Arc<JoinHandle<()>>,
+pub(in crate::node) struct MainchainTaskHandle {
     request_tx: mpsc::UnboundedSender<(Request, oneshot::Sender<Response>)>,
+    sync_status: Arc<RwLock<SyncStatus>>,
+    task: Arc<JoinHandle<()>>,
 }
 
 impl MainchainTaskHandle {
@@ -578,19 +595,43 @@ impl MainchainTaskHandle {
     {
         let (request_tx, request_rx) = mpsc::unbounded();
         let (event_tx, event_rx) = mpsc::unbounded();
+        let sync_status = Arc::new(RwLock::new(SyncStatus::NotSynced));
+        let initial_sync_guard = sync_status
+            .clone()
+            .try_write_owned()
+            .expect("fresh RwLock cannot be contended");
         let task = MainchainTask {
-            env,
             archive,
+            env,
+            event_tx,
+            initial_sync_guard,
             mainchain,
             request_rx,
-            event_tx,
         };
         let task = spawn(supervise("Mainchain", task.run(), fatal_error_tx));
         let task_handle = MainchainTaskHandle {
-            task: Arc::new(task),
             request_tx,
+            sync_status,
+            task: Arc::new(task),
         };
         (task_handle, event_rx)
+    }
+
+    pub fn try_sync_guard(&self) -> Result<SyncGuard<'_>, error::NotSynced> {
+        let guard =
+            self.sync_status.try_read().map_err(|_| error::NotSynced)?;
+        match *guard {
+            SyncStatus::NotSynced => Err(error::NotSynced),
+            SyncStatus::Synced => Ok(SyncGuard { _guard: guard }),
+        }
+    }
+
+    pub async fn sync_guard(&self) -> Result<SyncGuard<'_>, error::NotSynced> {
+        let guard = self.sync_status.read().await;
+        match *guard {
+            SyncStatus::NotSynced => Err(error::NotSynced),
+            SyncStatus::Synced => Ok(SyncGuard { _guard: guard }),
+        }
     }
 
     /// Send a request, and receive the response on a oneshot receiver

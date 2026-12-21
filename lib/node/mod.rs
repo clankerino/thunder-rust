@@ -35,7 +35,7 @@ use crate::{
 pub(crate) mod error;
 pub use error::Error;
 mod mainchain_task;
-use mainchain_task::MainchainTaskHandle;
+use mainchain_task::{MainchainTaskHandle, SyncGuard};
 mod net_task;
 use net_task::NetTaskHandle;
 mod reorg;
@@ -337,19 +337,21 @@ where
         Tx: BorrowMut<AuthorizedTransaction>,
     {
         {
+            let _sync_guard: SyncGuard<'_> =
+                self.task_handles.mainchain.try_sync_guard()?;
             let mut rotxn = self.env.write_txn().map_err(EnvError::from)?;
             self.state.regenerate_proof(
                 &rotxn,
                 &mut transaction.borrow_mut().transaction,
             )?;
-            let main_tip = self
+            let main_tip_height = self
                 .archive
                 .side_tips()
                 .get_mainchain_tip(&rotxn)
-                .map_err(archive::Error::from)?;
-            let main_tip_height = self
-                .archive
-                .get_main_height(&rotxn, main_tip.block_hash())?;
+                .map_err(archive::Error::from)?
+                .tip_info
+                .ok_or(Error::MainchainNotSynced)?
+                .height;
             self.state.validate_transaction(
                 &rotxn,
                 &self.batch_verification_ctxt,
@@ -430,6 +432,29 @@ where
         let rotxn = self.env.read_txn().map_err(EnvError::from)?;
         let tip = self.state.try_get_tip(&rotxn)?;
         Ok(tip)
+    }
+
+    pub fn try_get_mainchain_tip(
+        &self,
+    ) -> Result<Option<NonZeroBitcoinBlockHash>, Error> {
+        let _sync_guard: SyncGuard<'_> =
+            match self.task_handles.mainchain.try_sync_guard() {
+                Ok(guard) => guard,
+                Err(error::mainchain_task::NotSynced) => return Ok(None),
+            };
+        let rotxn = self.env.read_txn().map_err(EnvError::from)?;
+        let mainchain_tip = self
+            .archive
+            .side_tips()
+            .get_mainchain_tip(&rotxn)
+            .map_err(archive::Error::from)?;
+        Ok(mainchain_tip.try_block_hash())
+    }
+
+    pub async fn wait_until_mainchain_synced(&self) -> Result<(), Error> {
+        let _sync_guard: SyncGuard<'_> =
+            self.task_handles.mainchain.sync_guard().await?;
+        Ok(())
     }
 
     pub fn try_get_mainchain_tip_height(&self) -> Result<Option<u32>, Error> {
@@ -573,20 +598,21 @@ where
         number: usize,
     ) -> Result<(Vec<Authorized<FilledTransaction>>, bitcoin::Amount), Error>
     {
+        let _sync_guard: SyncGuard<'_> =
+            self.task_handles.mainchain.try_sync_guard()?;
         let mut rwtxn = self.env.write_txn().map_err(EnvError::from)?;
         let transactions = self.mempool.take(&rwtxn, number)?;
         let mut fee = bitcoin::Amount::ZERO;
         let mut returned_transactions = vec![];
         let mut spent_utxos = HashSet::new();
-        let main_tip_height = {
-            let main_tip = self
-                .archive
-                .side_tips()
-                .get_mainchain_tip(&rwtxn)
-                .map_err(archive::Error::from)?;
-            self.archive
-                .get_main_height(&rwtxn, main_tip.block_hash())?
-        };
+        let main_tip_height = self
+            .archive
+            .side_tips()
+            .get_mainchain_tip(&rwtxn)
+            .map_err(archive::Error::from)?
+            .tip_info
+            .ok_or(Error::MainchainNotSynced)?
+            .height;
         for transaction in transactions {
             let inputs: HashSet<_> =
                 transaction.transaction.inputs.iter().copied().collect();

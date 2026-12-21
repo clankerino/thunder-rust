@@ -7,7 +7,8 @@ use jsonrpsee::{
     types::ErrorObject,
 };
 use thunder::types::{
-    Address, Block, M6id, PointedOutput, SpentOutput, Txid, WithdrawalBundle,
+    Address, Block, M6id, NonZeroBitcoinBlockHash, PointedOutput, SpentOutput,
+    Txid, WithdrawalBundle,
     net::{Peer, PeerAddress},
     wallet::{Balance, TransferDests},
 };
@@ -253,6 +254,12 @@ impl<const ENABLE_PRIVATE_API: bool> rpc_api::node::RpcServer
             .node
             .get_bmm_inclusions(block_hash)
             .map_err(custom_err)
+    }
+
+    async fn get_mainchain_tip(
+        &self,
+    ) -> RpcResult<Option<NonZeroBitcoinBlockHash>> {
+        self.app.node.try_get_mainchain_tip().map_err(custom_err)
     }
 
     async fn get_stxos(

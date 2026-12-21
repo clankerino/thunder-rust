@@ -246,19 +246,26 @@ impl TaskRunner {
                 .side_tips()
                 .get_mainchain_tip(&rotxn)
                 .map_err(archive::Error::from)?;
-            let main_tip_height = self
-                .ctxt
-                .archive
-                .get_main_height(&rotxn, main_tip.block_hash())?;
-            self.ctxt.state.validate_transaction(
-                &rotxn,
-                &self.ctxt.batch_verification_ctxt,
-                main_tip_height,
-                &tx,
-            )
+            main_tip.tip_info.map(|tip_info| {
+                self.ctxt.state.validate_transaction(
+                    &rotxn,
+                    &self.ctxt.batch_verification_ctxt,
+                    tip_info.height,
+                    &tx,
+                )
+            })
         };
         match validate_tx_result {
-            Err(err) => {
+            None => {
+                let () = Connection::send_response(
+                    self.ctxt.magic_bytes,
+                    response_tx,
+                    ResponseMessage::TransactionRejected(txid),
+                )
+                .await?;
+                Ok(())
+            }
+            Some(Err(err)) => {
                 let () = Connection::send_response(
                     self.ctxt.magic_bytes,
                     response_tx,
@@ -267,7 +274,7 @@ impl TaskRunner {
                 .await?;
                 Err(Error::from(err))
             }
-            Ok(_fee) => {
+            Some(Ok(_fee)) => {
                 let () = Connection::send_response(
                     self.ctxt.magic_bytes,
                     response_tx,

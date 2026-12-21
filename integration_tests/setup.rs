@@ -75,6 +75,8 @@ pub enum BmmError {
 pub enum SetupError {
     #[error("Failed to create thunder dir")]
     CreateThunderDir(#[source] std::io::Error),
+    #[error("Timed out waiting for mainchain sync")]
+    MainchainSyncTimeout,
     #[error(transparent)]
     ReservePort(#[from] reserve_port::Error),
     #[error(transparent)]
@@ -119,10 +121,11 @@ async fn start_thunder_app(
         .build(format!("http://127.0.0.1:{rpc_port}"))?;
     let mut last_err = None;
     for _ in 0..100 {
-        match rpc_client.list_peers().await {
-            Ok(_) => {
+        match rpc_client.get_mainchain_tip().await {
+            Ok(Some(_)) => return Ok((thunder_app_task, rpc_client)),
+            Ok(None) => {
                 last_err = None;
-                break;
+                sleep(Duration::from_millis(200)).await;
             }
             Err(err) => {
                 last_err = Some(err);
@@ -130,10 +133,10 @@ async fn start_thunder_app(
             }
         }
     }
-    if let Some(err) = last_err {
-        return Err(err.into());
+    match last_err {
+        Some(err) => Err(err.into()),
+        None => Err(SetupError::MainchainSyncTimeout),
     }
-    Ok((thunder_app_task, rpc_client))
 }
 
 #[derive(Debug)]
