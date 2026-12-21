@@ -94,10 +94,15 @@ fn configure_client(
     Ok(ClientConfig::new(Arc::new(client_config)))
 }
 
+struct ServerTlsConfig {
+    cert_der: Vec<u8>,
+    config: ServerConfig,
+}
+
 /// Returns default server configuration along with its certificate.
 fn configure_server(
     mut server_names: HashSet<String>,
-) -> Result<(ServerConfig, Vec<u8>), error::Error> {
+) -> Result<ServerTlsConfig, error::Error> {
     server_names.insert("localhost".to_owned());
     let server_names = Vec::from_iter(server_names);
     let cert_key = rcgen::generate_simple_self_signed(server_names)?;
@@ -106,19 +111,23 @@ fn configure_server(
     let cert_der = cert_key.cert.der().to_vec();
     let cert_chain = vec![cert_key.cert.into()];
 
-    let mut server_config =
-        ServerConfig::with_single_cert(cert_chain, priv_key)?;
-    let transport_config = Arc::get_mut(&mut server_config.transport).unwrap();
+    let mut config = ServerConfig::with_single_cert(cert_chain, priv_key)?;
+    let transport_config = Arc::get_mut(&mut config.transport).unwrap();
     transport_config.max_concurrent_uni_streams(1_u8.into());
 
-    Ok((server_config, cert_der))
+    Ok(ServerTlsConfig { cert_der, config })
+}
+
+pub(in crate::net) struct BoundServerEndpoint {
+    pub endpoint: Endpoint,
+    pub ip_families: IpFamilies,
 }
 
 pub(in crate::net) fn bind_server_endpoint(
     bind_addr: SocketAddr,
     server_names: HashSet<String>,
-) -> Result<(Endpoint, Vec<u8>, IpFamilies), error::Error> {
-    let (server_config, server_cert) = configure_server(server_names)?;
+) -> Result<BoundServerEndpoint, error::Error> {
+    let ServerTlsConfig { cert_der, config } = configure_server(server_names)?;
     tracing::info!("creating server endpoint: binding to {bind_addr}");
     let socket =
         std::net::UdpSocket::bind(bind_addr).map_err(error::Error::Quinn)?;
@@ -142,28 +151,15 @@ pub(in crate::net) fn bind_server_endpoint(
     })?;
     let mut endpoint = Endpoint::new(
         quinn::EndpointConfig::default(),
-        Some(server_config),
+        Some(config),
         socket,
         runtime,
     )
     .map_err(error::Error::Quinn)?;
-    let client_cfg = configure_client(server_cert.clone())?;
+    let client_cfg = configure_client(cert_der)?;
     endpoint.set_default_client_config(client_cfg);
-    Ok((endpoint, server_cert, ip_families))
-}
-
-/// Constructs a QUIC endpoint configured to listen for incoming connections on a certain address
-/// and port.
-///
-/// ## Returns
-///
-/// - a stream of incoming QUIC connections
-/// - server certificate serialized into DER format
-pub fn make_server_endpoint(
-    bind_addr: SocketAddr,
-    server_names: HashSet<String>,
-) -> Result<(Endpoint, Vec<u8>), error::Error> {
-    let (endpoint, server_cert, _ip_families): (_, _, IpFamilies) =
-        bind_server_endpoint(bind_addr, server_names)?;
-    Ok((endpoint, server_cert))
+    Ok(BoundServerEndpoint {
+        endpoint,
+        ip_families,
+    })
 }

@@ -49,8 +49,7 @@ pub(in crate::net) use addr::{
 pub use driver::Driver;
 use driver::DriverCommand;
 pub(crate) use driver::Event;
-use endpoint::bind_server_endpoint;
-pub use endpoint::make_server_endpoint;
+use endpoint::{BoundServerEndpoint, bind_server_endpoint};
 pub use error::Error;
 use peer::{
     ActivePeers, Connection, ConnectionContext as PeerConnectionCtxt,
@@ -659,8 +658,10 @@ impl Net {
     where
         R: rand::CryptoRng,
     {
-        let (server, _server_cert, ip_families): (_, Vec<u8>, _) =
-            bind_server_endpoint(bind_addr, server_names)?;
+        let BoundServerEndpoint {
+            endpoint: server,
+            ip_families,
+        } = bind_server_endpoint(bind_addr, server_names)?;
         let listen_addr = CanonicalSocketAddr::new(
             server.local_addr().map_err(Error::Quinn)?,
         );

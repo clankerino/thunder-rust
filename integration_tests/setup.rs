@@ -115,7 +115,6 @@ async fn start_thunder_app(
             },
         );
     tracing::debug!("Started thunder");
-    sleep(Duration::from_secs(1)).await;
     let rpc_client = jsonrpsee::http_client::HttpClient::builder()
         .build(format!("http://127.0.0.1:{rpc_port}"))?;
     let mut last_err = None;
@@ -193,8 +192,9 @@ impl PostSetup {
             reserved_ports,
             thunder_app,
         } = self;
-        drop(_thunder_app_task);
-        sleep(Duration::from_secs(1)).await;
+        let task = _thunder_app_task.into_inner();
+        task.abort();
+        let _join_res: Result<(), tokio::task::JoinError> = task.await;
         StoppedPostSetup {
             deposit_address,
             reserved_ports,

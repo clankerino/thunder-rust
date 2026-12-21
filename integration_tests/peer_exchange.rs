@@ -1,8 +1,8 @@
 //! The discoverer learns about `initial_peer` in the introducer's initial
 //! `GetPeers` reply and about `late_peer` in a subsequent announcement, then
-//! restarts without the introducer to verify that it reconnects to both from
-//! `verified_reachable_peers` and discovers `inbound_peer` (which only dialed
-//! outbound and announced listening).
+//! restarts without the introducer to verify that it reconnects to each from
+//! `verified_reachable_peers` independently and discovers `inbound_peer`
+//! (which only dialed outbound and announced listening).
 
 use std::{net::SocketAddr, time::Duration};
 
@@ -223,7 +223,7 @@ async fn peer_exchange_task(
         .rpc_client
         .forget_peer(introducer.net_addr().into())
         .await?;
-    drop(introducer);
+    let _stopped_introducer = introducer.stop().await;
     let () = wait_for_disconnection(&discoverer, introducer_addr).await?;
 
     let discoverer_addr = SocketAddr::from(discoverer.net_addr());
@@ -231,8 +231,22 @@ async fn peer_exchange_task(
     let () = wait_for_disconnection(&initial_peer, discoverer_addr).await?;
     let () = wait_for_disconnection(&late_peer, discoverer_addr).await?;
 
-    // inbound_peer only dials initial_peer outbound (nobody calls connect_peer
-    // with inbound_peer's address) and announces that it is listening.
+    // Stop initial_peer so only late_peer is running, then restart discoverer:
+    // reconnecting proves late_peer was persisted in verified_reachable_peers.
+    let initial_peer_addr = SocketAddr::from(initial_peer.net_addr());
+    let stopped_initial_peer = initial_peer.stop().await;
+    let () = wait_for_disconnection(&late_peer, initial_peer_addr).await?;
+
+    let discoverer = stopped_discoverer.start(res_tx.clone()).await?;
+    let () = wait_for_connection(&discoverer, &late_peer).await?;
+
+    // Stop discoverer and late_peer, then bring back initial_peer along with
+    // inbound_peer (which only dials initial_peer outbound and announces that
+    // it is listening).
+    let stopped_discoverer = discoverer.stop().await;
+    let _stopped_late_peer = late_peer.stop().await;
+
+    let initial_peer = stopped_initial_peer.start(res_tx.clone()).await?;
     let inbound_peer = PostSetup::setup(
         Init {
             data_dir_suffix: Some("inbound-peer".to_owned()),
@@ -253,13 +267,12 @@ async fn peer_exchange_task(
         "inbound peer did not sync initial peer's block",
     )
     .await?;
-    let () = wait_for_connection(&inbound_peer, &late_peer).await?;
 
-    // Restart the discoverer: it should reconnect to initial_peer and late_peer
-    // from verified_reachable_peers, and learn inbound_peer via GetPeers.
+    // Restart discoverer with late_peer and introducer stopped: reconnecting
+    // proves initial_peer was also persisted in verified_reachable_peers, and
+    // connecting to inbound_peer proves discovery via GetPeers.
     let discoverer = stopped_discoverer.start(res_tx).await?;
     let () = wait_for_connection(&discoverer, &initial_peer).await?;
-    let () = wait_for_connection(&discoverer, &late_peer).await?;
     let () = wait_for_connection(&discoverer, &inbound_peer).await?;
     anyhow::ensure!(
         !discoverer
@@ -270,7 +283,7 @@ async fn peer_exchange_task(
             .any(|p| p.address == introducer_addr)
     );
 
-    drop((discoverer, inbound_peer, initial_peer, late_peer));
+    drop((discoverer, inbound_peer, initial_peer));
     drop(enforcer.tasks);
     sleep(Duration::from_secs(1)).await;
     enforcer.directories.base_dir.cleanup()?;
