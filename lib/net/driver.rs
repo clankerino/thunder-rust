@@ -18,15 +18,25 @@ use crate::{
         CanonicalPeerAddress, CanonicalSocketAddr, ConnectionKey,
         MAX_CONCURRENT_HANDSHAKES, Net, PeerRequest, PeerResponse,
         dialer::{Dialer, DialerEvent},
-        error, peer,
+        error, peer, peer_message,
     },
-    types::{AuthorizedTransaction, Tip},
+    types::{AuthorizedTransaction, Block, Header, Tip},
     util::ErrorChain,
 };
 
 /// Domain-level peer events forwarded from [`crate::net`] to the node.
 #[derive(Debug)]
-pub enum Event {
+pub(crate) enum Event {
+    BlockResponse {
+        block: Box<Block>,
+        key: ConnectionKey,
+        req: peer_message::GetBlockRequest,
+    },
+    HeadersResponse {
+        headers: Vec<Header>,
+        key: ConnectionKey,
+        req: peer_message::GetHeadersRequest,
+    },
     NewTipReady {
         key: ConnectionKey,
         tip: Tip,
@@ -35,22 +45,18 @@ pub enum Event {
         key: ConnectionKey,
         tx: Box<AuthorizedTransaction>,
     },
-    Response {
-        key: ConnectionKey,
-        inner: Box<(PeerResponse, PeerRequest)>,
-    },
 }
 
 /// Internal commands sent from [`Net`] methods to [`Driver`].
 #[derive(Debug)]
 pub(in crate::net) enum DriverCommand {
-    Connected(CanonicalPeerAddress),
-    Disconnected {
+    ConnectRequested(CanonicalPeerAddress),
+    Forgotten(CanonicalPeerAddress),
+    InvalidPeer {
+        peer_addr: CanonicalPeerAddress,
         was_outbound: bool,
     },
-    Forgotten(CanonicalPeerAddress),
-    Rejected {
-        peer_addr: CanonicalPeerAddress,
+    ManualDisconnect {
         was_outbound: bool,
     },
 }
@@ -115,6 +121,21 @@ struct DriverState {
 }
 
 impl DriverState {
+    fn reject_invalid_response(
+        &mut self,
+        key: ConnectionKey,
+        request: &PeerRequest,
+        response: &PeerResponse,
+    ) -> Result<Option<Event>, error::FatalError> {
+        tracing::warn!(%key, ?request, ?response, "Invalid response from peer");
+        if let Some((peer_addr, was_outbound)) =
+            self.net.remove_invalid_peer(&self.env, key)?
+        {
+            let () = self.dialer.on_invalid_peer(peer_addr, was_outbound)?;
+        }
+        Ok(None)
+    }
+
     fn handle_peer_response(
         &mut self,
         key: ConnectionKey,
@@ -130,41 +151,65 @@ impl DriverState {
                 Ok(None)
             }
             (
+                PeerRequest::GetBlock(
+                    req @ peer_message::GetBlockRequest {
+                        descendant_tip: Some(_),
+                        peer_state_id: Some(_),
+                        ..
+                    },
+                ),
+                PeerResponse::Block(block),
+            ) => Ok(Some(Event::BlockResponse { block, key, req })),
+            (
+                PeerRequest::GetBlock(peer_message::GetBlockRequest {
+                    block_hash: req_block_hash,
+                    descendant_tip: Some(_),
+                    ancestor: _,
+                    peer_state_id: Some(_),
+                }),
+                PeerResponse::NoBlock {
+                    block_hash: resp_block_hash,
+                },
+            ) if req_block_hash == resp_block_hash => Ok(None),
+            (
+                PeerRequest::GetHeaders(
+                    req @ peer_message::GetHeadersRequest {
+                        height: Some(_),
+                        peer_state_id: Some(_),
+                        ..
+                    },
+                ),
+                PeerResponse::Headers(headers),
+            ) => Ok(Some(Event::HeadersResponse { headers, key, req })),
+            (
+                PeerRequest::GetHeaders(peer_message::GetHeadersRequest {
+                    start: _,
+                    end,
+                    height: _,
+                    peer_state_id: _,
+                }),
+                PeerResponse::NoHeader { block_hash },
+            ) if end == block_hash => Ok(None),
+            (
+                PeerRequest::PushTransaction(_),
+                PeerResponse::TransactionAccepted(_)
+                | PeerResponse::TransactionRejected(_),
+            ) => Ok(None),
+            (
                 request @ (PeerRequest::AnnounceListening
                 | PeerRequest::AnnouncePeer(_)
-                | PeerRequest::GetPeers(_)),
-                response,
-            )
-            | (request, response @ PeerResponse::Peers(_)) => {
-                tracing::warn!(
-                    %key,
-                    ?request,
-                    ?response,
-                    "Invalid peer-exchange response from peer"
-                );
-                if let Some((peer_addr, was_outbound)) =
-                    self.net.remove_invalid_peer(&self.env, key)?
-                {
-                    let () = self
-                        .dialer
-                        .on_peer_rejected(peer_addr, was_outbound)?;
-                }
-                Ok(None)
-            }
-            (
-                request @ (PeerRequest::GetBlock(_)
+                | PeerRequest::GetBlock(_)
                 | PeerRequest::GetHeaders(_)
+                | PeerRequest::GetPeers(_)
                 | PeerRequest::PushTransaction(_)),
                 response @ (PeerResponse::Block(_)
                 | PeerResponse::Headers(_)
                 | PeerResponse::NoBlock { .. }
                 | PeerResponse::NoHeader { .. }
+                | PeerResponse::Peers(_)
                 | PeerResponse::TransactionAccepted(_)
                 | PeerResponse::TransactionRejected(_)),
-            ) => Ok(Some(Event::Response {
-                key,
-                inner: Box::new((response, request)),
-            })),
+            ) => self.reject_invalid_response(key, &request, &response),
         }
     }
 
@@ -183,8 +228,8 @@ impl DriverState {
                     self.dialer.on_peer_error(key, err, resolved_peer_addr)?;
                 Ok(None)
             }
-            peer::Info::HeartbeatVerified => {
-                let () = self.dialer.on_peer_verified(key)?;
+            peer::Info::InitialHeartbeatAccepted => {
+                let () = self.dialer.on_initial_heartbeat_accepted(key)?;
                 Ok(None)
             }
             peer::Info::NewTipReady(tip) => {
@@ -202,7 +247,7 @@ impl DriverState {
                     tx: Box::new(tx),
                 }))
             }
-            peer::Info::PeerAnnounced(announced_addr) => {
+            peer::Info::PeerAddressAnnounced(announced_addr) => {
                 if !self.net.has_active_connection(key) {
                     return Ok(None);
                 }
@@ -246,23 +291,23 @@ impl DriverState {
             }
             DriverItem::Command(cmd) => {
                 match cmd {
-                    DriverCommand::Connected(peer_addr) => {
-                        let () = self.dialer.on_peer_connected(peer_addr);
-                    }
-                    DriverCommand::Disconnected { was_outbound } => {
-                        let () =
-                            self.dialer.on_peer_disconnected(was_outbound)?;
+                    DriverCommand::ConnectRequested(peer_addr) => {
+                        let () = self.dialer.on_connect_requested(peer_addr);
                     }
                     DriverCommand::Forgotten(peer_addr) => {
                         let () = self.dialer.on_peer_forgotten(peer_addr);
                     }
-                    DriverCommand::Rejected {
+                    DriverCommand::InvalidPeer {
                         peer_addr,
                         was_outbound,
                     } => {
                         let () = self
                             .dialer
-                            .on_peer_rejected(peer_addr, was_outbound)?;
+                            .on_invalid_peer(peer_addr, was_outbound)?;
+                    }
+                    DriverCommand::ManualDisconnect { was_outbound } => {
+                        let () =
+                            self.dialer.on_manual_disconnect(was_outbound)?;
                     }
                 }
                 Ok(None)
@@ -276,7 +321,7 @@ impl DriverState {
             }
             DriverItem::PeerInfo(Some((key, None))) => {
                 tracing::warn!(%key, "Connection to peer closed");
-                let () = self.dialer.on_peer_closed(key)?;
+                let () = self.dialer.on_connection_closed(key)?;
                 Ok(None)
             }
             DriverItem::PeerInfo(Some((key, Some(peer_info)))) => {
@@ -291,6 +336,7 @@ impl DriverState {
 #[must_use]
 pub struct Driver {
     driver_cmd_rx: mpsc::UnboundedReceiver<DriverCommand>,
+    env: Env<heed::WithoutTls>,
     net: Net,
     peer_info_rx: mpsc::UnboundedReceiver<(ConnectionKey, Option<peer::Info>)>,
     rng: ChaCha20Rng,
@@ -299,6 +345,7 @@ pub struct Driver {
 impl Driver {
     pub(in crate::net) fn new(
         net: Net,
+        env: Env<heed::WithoutTls>,
         peer_info_rx: mpsc::UnboundedReceiver<(
             ConnectionKey,
             Option<peer::Info>,
@@ -308,18 +355,19 @@ impl Driver {
     ) -> Self {
         Self {
             driver_cmd_rx,
+            env,
             net,
             peer_info_rx,
             rng,
         }
     }
 
-    pub fn into_stream(
+    pub(crate) fn into_stream(
         self,
-        env: Env<heed::WithoutTls>,
     ) -> impl Stream<Item = Result<Event, error::FatalError>> {
         let Self {
             driver_cmd_rx,
+            env,
             net,
             peer_info_rx,
             rng,

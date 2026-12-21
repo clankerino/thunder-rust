@@ -264,6 +264,20 @@ impl NetTask {
     ) -> Result<(), Error> {
         tracing::trace!(?event, "mailbox item: received net event");
         match event {
+            net::Event::BlockResponse { block, key, req } => {
+                let () = peer_response::handle_block(
+                    ctxt,
+                    descendant_tips,
+                    new_tip_ready_tx,
+                    key,
+                    req,
+                    &block,
+                )?;
+            }
+            net::Event::HeadersResponse { headers, key, req } => {
+                let () =
+                    peer_response::handle_headers(ctxt, key, req, headers)?;
+            }
             net::Event::NewTipReady { key, tip } => {
                 tracing::debug!(
                     ?tip,
@@ -279,22 +293,6 @@ impl NetTask {
             net::Event::NewTransaction { key, tx } => {
                 let () = Self::handle_new_transaction(ctxt, key, *tx)?;
             }
-            net::Event::Response { key, inner } => {
-                let (resp, req) = *inner;
-                tracing::trace!(
-                    resp = format!("{resp:#?}"),
-                    req = format!("{req:#?}"),
-                    "mailbox item: received peer response"
-                );
-                let () = peer_response::handle(
-                    ctxt,
-                    descendant_tips,
-                    new_tip_ready_tx,
-                    key,
-                    resp,
-                    req,
-                )?;
-            }
         }
         Ok(())
     }
@@ -304,10 +302,8 @@ impl NetTask {
         let mainchain_task_event_stream = self
             .mainchain_task_event_rx
             .map(MailboxItem::MainchainBlockEvent);
-        let net_event_stream = self
-            .net_driver
-            .into_stream(self.ctxt.env.clone())
-            .map(MailboxItem::NetEvent);
+        let net_event_stream =
+            self.net_driver.into_stream().map(MailboxItem::NetEvent);
         let new_tip_ready_stream =
             self.new_tip_ready_rx.map(|(block_hash, addr, resp_tx)| {
                 MailboxItem::NewTipReady(block_hash, addr, resp_tx)

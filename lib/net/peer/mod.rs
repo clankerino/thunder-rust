@@ -4,7 +4,7 @@ use std::{
     num::NonZeroUsize,
     sync::{
         Arc,
-        atomic::{self, AtomicBool, AtomicU8},
+        atomic::{self, AtomicU8, AtomicU64},
     },
 };
 
@@ -17,7 +17,6 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use thunder_types::authorization::BatchVerificationContext;
 use tokio::{spawn, task::JoinHandle, time::Duration};
-use uuid::Uuid;
 
 use crate::{
     archive::Archive,
@@ -136,11 +135,11 @@ pub enum Info {
         resolved_peer_addr: ResolvedPeerAddress,
     },
     /// First heartbeat accepted by the peer state checks.
-    HeartbeatVerified,
+    InitialHeartbeatAccepted,
     /// New tip ready (body and header exist in archive, BMM verified)
     NewTipReady(Tip),
     NewTransaction(AuthorizedTransaction),
-    PeerAnnounced(CanonicalSocketAddr),
+    PeerAddressAnnounced(CanonicalSocketAddr),
     Response(Box<(ResponseMessage, Request)>),
 }
 
@@ -394,74 +393,122 @@ pub struct ConnectionContext {
     pub state: State,
 }
 
-/// Monotonic connection lifecycle and peer-exchange capability state.
+/// Monotonic connection lifecycle and peer-exchange capability stage.
 #[derive(
     Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, strum::FromRepr,
 )]
 #[repr(u8)]
-pub(in crate::net) enum ConnectionStatus {
+pub(in crate::net) enum ConnectionStage {
     Connecting = 0,
     Connected = 1,
-    ConnectedPeerExchange = 2,
-    ConnectedPeerListening = 3,
+    ReceivedMessage = 2,
+    InitialHeartbeatAccepted = 3,
+    PeerExchange = 4,
+    PeerListening = 5,
 }
 
-impl ConnectionStatus {
+impl ConnectionStage {
+    pub(in crate::net) fn initial_heartbeat_accepted(self) -> bool {
+        match self {
+            Self::Connecting | Self::Connected | Self::ReceivedMessage => false,
+            Self::InitialHeartbeatAccepted
+            | Self::PeerExchange
+            | Self::PeerListening => true,
+        }
+    }
+
     pub(in crate::net) fn peer_is_listening(self) -> bool {
         match self {
             Self::Connecting
             | Self::Connected
-            | Self::ConnectedPeerExchange => false,
-            Self::ConnectedPeerListening => true,
+            | Self::ReceivedMessage
+            | Self::InitialHeartbeatAccepted
+            | Self::PeerExchange => false,
+            Self::PeerListening => true,
+        }
+    }
+
+    pub(in crate::net) fn received_msg_successfully(self) -> bool {
+        match self {
+            Self::Connecting | Self::Connected => false,
+            Self::ReceivedMessage
+            | Self::InitialHeartbeatAccepted
+            | Self::PeerExchange
+            | Self::PeerListening => true,
         }
     }
 
     pub(in crate::net) fn supports_peer_exchange(self) -> bool {
         match self {
-            Self::Connecting | Self::Connected => false,
-            Self::ConnectedPeerExchange | Self::ConnectedPeerListening => true,
+            Self::Connecting
+            | Self::Connected
+            | Self::ReceivedMessage
+            | Self::InitialHeartbeatAccepted => false,
+            Self::PeerExchange | Self::PeerListening => true,
         }
     }
 }
 
-impl From<ConnectionStatus> for PeerConnectionStatus {
-    fn from(status: ConnectionStatus) -> Self {
-        match status {
-            ConnectionStatus::Connecting => Self::Connecting,
-            ConnectionStatus::Connected
-            | ConnectionStatus::ConnectedPeerExchange
-            | ConnectionStatus::ConnectedPeerListening => Self::Connected,
+impl From<ConnectionStage> for PeerConnectionStatus {
+    fn from(stage: ConnectionStage) -> Self {
+        match stage {
+            ConnectionStage::Connecting => Self::Connecting,
+            ConnectionStage::Connected
+            | ConnectionStage::ReceivedMessage
+            | ConnectionStage::InitialHeartbeatAccepted
+            | ConnectionStage::PeerExchange
+            | ConnectionStage::PeerListening => Self::Connected,
         }
     }
 }
 
-/// Atomic representation of [`ConnectionStatus`].
+/// Atomic representation of [`ConnectionStage`].
 #[repr(transparent)]
-pub(in crate::net) struct AtomicStatus(AtomicU8);
+pub(in crate::net) struct AtomicConnectionStage(AtomicU8);
 
-impl AtomicStatus {
+impl AtomicConnectionStage {
     #[inline(always)]
-    fn new(status: ConnectionStatus) -> Self {
-        Self(AtomicU8::new(status as u8))
+    fn new(stage: ConnectionStage) -> Self {
+        Self(AtomicU8::new(stage as u8))
     }
 
     #[inline(always)]
-    pub(in crate::net) fn load(&self) -> ConnectionStatus {
-        ConnectionStatus::from_repr(self.0.load(atomic::Ordering::Acquire))
-            .expect("AtomicStatus always stores a valid ConnectionStatus")
+    pub(in crate::net) fn load(&self) -> ConnectionStage {
+        ConnectionStage::from_repr(self.0.load(atomic::Ordering::Acquire))
+            .expect(
+                "AtomicConnectionStage always stores a valid ConnectionStage",
+            )
     }
 
-    /// Upgrade to at least `status` without downgrading.
-    /// Returns the previous state.
+    /// Upgrade to at least `stage` without downgrading.
+    /// Returns the previous stage.
     #[inline(always)]
     pub(in crate::net) fn upgrade(
         &self,
-        status: ConnectionStatus,
-    ) -> ConnectionStatus {
-        ConnectionStatus::from_repr(
-            self.0.fetch_max(status as u8, atomic::Ordering::AcqRel),
+        stage: ConnectionStage,
+    ) -> ConnectionStage {
+        ConnectionStage::from_repr(
+            self.0.fetch_max(stage as u8, atomic::Ordering::AcqRel),
         )
-        .expect("AtomicStatus always stores a valid ConnectionStatus")
+        .expect("AtomicConnectionStage always stores a valid ConnectionStage")
+    }
+}
+
+/// Process-local unique identifier for a peer connection instance.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[repr(transparent)]
+pub(in crate::net) struct ConnectionId(u64);
+
+impl ConnectionId {
+    fn next() -> Self {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+        Self(NEXT_ID.fetch_add(1, atomic::Ordering::Relaxed))
+    }
+}
+
+impl std::fmt::Display for ConnectionId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "#{}", self.0)
     }
 }
 
@@ -469,14 +516,14 @@ impl AtomicStatus {
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct ConnectionKey {
     pub(in crate::net) addr: CanonicalSocketAddr,
-    pub(in crate::net) id: Uuid,
+    pub(in crate::net) id: ConnectionId,
 }
 
 impl ConnectionKey {
     pub(in crate::net) fn new(addr: CanonicalSocketAddr) -> Self {
         Self {
             addr,
-            id: Uuid::now_v7(),
+            id: ConnectionId::next(),
         }
     }
 
@@ -491,19 +538,10 @@ impl std::fmt::Display for ConnectionKey {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(in crate::net) enum DialAttempt {
-    Initial,
-    Reconnect,
-}
-
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(in crate::net) enum DialSource {
     Discovered,
-    Known {
-        attempt: DialAttempt,
-        peer_addr: CanonicalPeerAddress,
-    },
+    Known(CanonicalPeerAddress),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -516,34 +554,29 @@ pub(in crate::net) enum ConnectionDirection {
 pub struct ConnectionHandle {
     task: JoinHandle<()>,
     pub(in crate::net) direction: ConnectionDirection,
-    /// `true` once the first heartbeat passes peer state checks.
-    pub(in crate::net) heartbeat_verified: Arc<AtomicBool>,
-    pub(in crate::net) id: Uuid,
-    /// Indicates that at least one message has been received successfully
-    pub(in crate::net) received_msg_successfully: Arc<AtomicBool>,
-    /// Atomic representation of [`ConnectionStatus`]
-    pub(in crate::net) status: Arc<AtomicStatus>,
+    pub(in crate::net) id: ConnectionId,
+    /// Atomic representation of [`ConnectionStage`]
+    pub(in crate::net) stage: Arc<AtomicConnectionStage>,
     /// Push messages from connection task / net task / node
     pub internal_message_tx: mpsc::UnboundedSender<InternalMessage>,
 }
 
 impl ConnectionHandle {
     pub fn connection_status(&self) -> PeerConnectionStatus {
-        self.status.load().into()
+        self.stage.load().into()
     }
 
-    pub(in crate::net) fn heartbeat_verified(&self) -> bool {
-        self.heartbeat_verified.load(atomic::Ordering::Acquire)
+    pub(in crate::net) fn initial_heartbeat_accepted(&self) -> bool {
+        self.stage.load().initial_heartbeat_accepted()
     }
 
     /// Indicates that at least one message has been received successfully
     pub fn received_msg_successfully(&self) -> bool {
-        self.received_msg_successfully
-            .load(atomic::Ordering::Acquire)
+        self.stage.load().received_msg_successfully()
     }
 
     pub(in crate::net) fn supports_peer_exchange(&self) -> bool {
-        self.status.load().supports_peer_exchange()
+        self.stage.load().supports_peer_exchange()
     }
 
     /// `true` if this node dialed the peer, `false` if the peer connected
@@ -555,28 +588,11 @@ impl ConnectionHandle {
         }
     }
 
-    pub(in crate::net) fn is_verified_listening_inbound(&self) -> bool {
-        match self.direction {
-            ConnectionDirection::Inbound => {
-                self.heartbeat_verified()
-                    && self.status.load().peer_is_listening()
-            }
-            ConnectionDirection::Outbound { .. } => false,
-        }
-    }
-
-    pub(in crate::net) fn is_verified_outbound(&self) -> bool {
-        match self.direction {
-            ConnectionDirection::Inbound => false,
-            ConnectionDirection::Outbound { .. } => self.heartbeat_verified(),
-        }
-    }
-
     pub(in crate::net) fn is_connecting_discovered_outbound(&self) -> bool {
         match self.direction {
             ConnectionDirection::Inbound
             | ConnectionDirection::Outbound {
-                source: DialSource::Known { .. },
+                source: DialSource::Known(_),
             } => false,
             ConnectionDirection::Outbound {
                 source: DialSource::Discovered,
@@ -584,18 +600,6 @@ impl ConnectionHandle {
                 PeerConnectionStatus::Connecting => true,
                 PeerConnectionStatus::Connected => false,
             },
-        }
-    }
-
-    pub(in crate::net) fn is_discovered_outbound(&self) -> bool {
-        match self.direction {
-            ConnectionDirection::Inbound
-            | ConnectionDirection::Outbound {
-                source: DialSource::Known { .. },
-            } => false,
-            ConnectionDirection::Outbound {
-                source: DialSource::Discovered,
-            } => true,
         }
     }
 }
@@ -607,8 +611,8 @@ impl Drop for ConnectionHandle {
 }
 
 /// Handle an existing connection
-pub fn handle(
-    id: Uuid,
+pub(in crate::net) fn handle(
+    id: ConnectionId,
     ctxt: ConnectionContext,
     connection: Connection,
     rng: ChaCha20Rng,
@@ -618,26 +622,21 @@ pub fn handle(
     let (info_tx, info_rx) = mpsc::unbounded();
     let (mailbox_tx, mailbox_rx) = mailbox::new();
     let internal_message_tx = mailbox_tx.internal_message_tx.clone();
-    let heartbeat_verified = Arc::new(AtomicBool::new(false));
-    let received_msg_successfully = Arc::new(AtomicBool::new(false));
-    let status = Arc::new(AtomicStatus::new(ConnectionStatus::Connected));
+    let stage =
+        Arc::new(AtomicConnectionStage::new(ConnectionStage::Connected));
     let resolved_addr = ctxt.resolved_address.clone();
     let connection_task = {
-        let heartbeat_verified = heartbeat_verified.clone();
         let info_tx = info_tx.clone();
-        let received_msg_successfully = received_msg_successfully.clone();
-        let status = status.clone();
+        let stage = stage.clone();
         move || async move {
             let connection_task = ConnectionTask {
                 connection,
                 ctxt,
-                heartbeat_verified,
                 info_tx,
                 mailbox_rx,
                 mailbox_tx,
-                received_msg_successfully,
                 rng,
-                status,
+                stage,
             };
             connection_task.run().await
         }
@@ -665,51 +664,44 @@ pub fn handle(
     let connection_handle = ConnectionHandle {
         task,
         direction: ConnectionDirection::Inbound,
-        heartbeat_verified,
         id,
-        received_msg_successfully,
-        status,
+        stage,
         internal_message_tx,
     };
     (connection_handle, info_rx)
 }
 
-pub fn connect(
-    id: Uuid,
+pub(in crate::net) fn connect(
+    id: ConnectionId,
     connecting: quinn::Connecting,
     ctxt: ConnectionContext,
     source: DialSource,
     rng: ChaCha20Rng,
 ) -> (ConnectionHandle, mpsc::UnboundedReceiver<Info>) {
-    let status = Arc::new(AtomicStatus::new(ConnectionStatus::Connecting));
-    let heartbeat_verified = Arc::new(AtomicBool::new(false));
-    let received_msg_successfully = Arc::new(AtomicBool::new(false));
+    let stage =
+        Arc::new(AtomicConnectionStage::new(ConnectionStage::Connecting));
     let (info_tx, info_rx) = mpsc::unbounded();
     let (mailbox_tx, mailbox_rx) = mailbox::new();
     let internal_message_tx = mailbox_tx.internal_message_tx.clone();
     let resolved_address = ctxt.resolved_address.clone();
     let connection_task = {
-        let heartbeat_verified = heartbeat_verified.clone();
-        let received_msg_successfully = received_msg_successfully.clone();
-        let status = status.clone();
+        let stage = stage.clone();
         let info_tx = info_tx.clone();
         move || async move {
             let connection =
                 Connection::from_connecting(connecting, ctxt.magic_bytes)
                     .await?;
-            let _prev: ConnectionStatus =
-                status.upgrade(ConnectionStatus::Connected);
+            let _prev: ConnectionStage =
+                stage.upgrade(ConnectionStage::Connected);
 
             let connection_task = ConnectionTask {
                 connection,
                 ctxt,
-                heartbeat_verified,
                 info_tx,
                 mailbox_rx,
                 mailbox_tx,
-                received_msg_successfully,
                 rng,
-                status,
+                stage,
             };
             connection_task.run().await
         }
@@ -731,10 +723,8 @@ pub fn connect(
     let connection_handle = ConnectionHandle {
         task,
         direction: ConnectionDirection::Outbound { source },
-        heartbeat_verified,
         id,
-        received_msg_successfully,
-        status,
+        stage,
         internal_message_tx,
     };
     (connection_handle, info_rx)

@@ -46,15 +46,15 @@ pub(in crate::net) use addr::{
     CanonicalPeerAddress, CanonicalSocketAddr, IpFamilies,
     resolve_peer_address_for_families,
 };
+pub use driver::Driver;
 use driver::DriverCommand;
-pub use driver::{Driver, Event};
+pub(crate) use driver::Event;
 use endpoint::bind_server_endpoint;
 pub use endpoint::make_server_endpoint;
 pub use error::Error;
 use peer::{
     ActivePeers, Connection, ConnectionContext as PeerConnectionCtxt,
-    ConnectionDirection, ConnectionHandle as PeerConnectionHandle, DialAttempt,
-    DialSource,
+    ConnectionDirection, ConnectionHandle as PeerConnectionHandle, DialSource,
 };
 pub use peer::{
     ConnectionError as PeerConnectionError, ConnectionKey,
@@ -63,7 +63,7 @@ pub use peer::{
     message as peer_message,
 };
 use peer_exchange::{
-    DiscoveryPool, MAX_CONCURRENT_DISCOVERED_DIALS, VerifiedPeers,
+    DiscoveryPool, MAX_CONCURRENT_DISCOVERED_DIALS, VerifiedReachablePeers,
 };
 
 /// Incoming handshakes in progress at once. Further connection attempts wait
@@ -232,7 +232,7 @@ pub struct Net {
     peer_info_tx: mpsc::UnboundedSender<(ConnectionKey, Option<peer::Info>)>,
     discovery_pool: Arc<Mutex<DiscoveryPool>>,
     known_peers: DatabaseUnique<SerdeBincode<CanonicalPeerAddress>, Unit>,
-    verified_peers: VerifiedPeers,
+    verified_reachable_peers: VerifiedReachablePeers,
     _version: DatabaseUnique<UnitKey, SerdeBincode<Version>>,
 }
 
@@ -287,7 +287,8 @@ impl Net {
     }
 
     /// Disconnect an active peer connection without modifying `known_peers` or
-    /// `verified_peers`. Returns `true` if a connection was terminated.
+    /// `verified_reachable_peers`. Returns `true` if a connection was
+    /// terminated.
     pub fn disconnect_peer(&self, addr: SocketAddr) -> bool {
         let addr = CanonicalSocketAddr::new(addr);
         let removed = {
@@ -297,8 +298,15 @@ impl Net {
         let Some(handle) = removed else {
             return false;
         };
-        let is_discovered_outbound = handle.is_discovered_outbound();
-        let was_outbound = handle.is_outbound();
+        let (was_outbound, is_discovered_outbound) = match handle.direction {
+            ConnectionDirection::Inbound => (false, false),
+            ConnectionDirection::Outbound {
+                source: DialSource::Discovered,
+            } => (true, true),
+            ConnectionDirection::Outbound {
+                source: DialSource::Known(_),
+            } => (true, false),
+        };
         drop(handle);
         tracing::info!(%addr, "disconnected peer");
         if is_discovered_outbound {
@@ -309,7 +317,7 @@ impl Net {
         }
         let _send_err: Result<(), _> = self
             .driver_cmd_tx
-            .unbounded_send(DriverCommand::Disconnected { was_outbound });
+            .unbounded_send(DriverCommand::ManualDisconnect { was_outbound });
         true
     }
 
@@ -323,12 +331,9 @@ impl Net {
                 ConnectionDirection::Inbound => {}
                 ConnectionDirection::Outbound { source } => match source {
                     DialSource::Discovered => {
-                        *source = DialSource::Known {
-                            attempt: DialAttempt::Initial,
-                            peer_addr,
-                        };
+                        *source = DialSource::Known(peer_addr);
                     }
-                    DialSource::Known { .. } => {}
+                    DialSource::Known(_) => {}
                 },
             }
         }
@@ -349,7 +354,7 @@ impl Net {
                 source: DialSource::Discovered,
             } => CanonicalPeerAddress::from(key.addr),
             ConnectionDirection::Outbound {
-                source: DialSource::Known { peer_addr, .. },
+                source: DialSource::Known(peer_addr),
             } => peer_addr.clone(),
         };
         drop(handle);
@@ -360,7 +365,7 @@ impl Net {
 
     /// Disconnect a peer that sent invalid data, evicting it from discovered
     /// peer stores and refilling its outbound slot if applicable.
-    pub fn disconnect_invalid_peer(
+    pub(crate) fn disconnect_invalid_peer(
         &self,
         env: &Env<heed::WithoutTls>,
         key: ConnectionKey,
@@ -371,10 +376,11 @@ impl Net {
             return Ok(());
         };
         let _send_err: Result<(), _> =
-            self.driver_cmd_tx.unbounded_send(DriverCommand::Rejected {
-                peer_addr,
-                was_outbound,
-            });
+            self.driver_cmd_tx
+                .unbounded_send(DriverCommand::InvalidPeer {
+                    peer_addr,
+                    was_outbound,
+                });
         Ok(())
     }
 
@@ -426,7 +432,7 @@ impl Net {
                 DialSource::Discovered => {
                     tracing::debug!("already connected to peer");
                 }
-                DialSource::Known { .. } => {
+                DialSource::Known(_) => {
                     tracing::error!("already connected to peer");
                 }
             }
@@ -496,13 +502,12 @@ impl Net {
         &self,
         env: Env<heed::WithoutTls>,
         resolved_addr: ResolvedPeerAddress,
-        attempt: DialAttempt,
     ) -> Result<(), error::DialPeer> {
         let peer_addr = CanonicalPeerAddress::from_resolved(&resolved_addr);
         let _addr: CanonicalSocketAddr = self.start_outbound_connection(
             env,
             resolved_addr,
-            DialSource::Known { attempt, peer_addr },
+            DialSource::Known(peer_addr),
         )?;
         Ok(())
     }
@@ -558,7 +563,7 @@ impl Net {
                         let () = self
                             .discovery_pool
                             .lock()
-                            .reject_untried(addr, now);
+                            .evict_and_cooldown(addr, now);
                     }
                     error::DialPeer::CidsExhausted
                     | error::DialPeer::Endpoint(_) => {}
@@ -597,8 +602,8 @@ impl Net {
         }
         let _send_err: Result<(), _> = self
             .driver_cmd_tx
-            .unbounded_send(DriverCommand::Connected(peer_addr.clone()));
-        match self.dial_known_peer(env, resolved_addr, DialAttempt::Initial) {
+            .unbounded_send(DriverCommand::ConnectRequested(peer_addr.clone()));
+        match self.dial_known_peer(env, resolved_addr) {
             Ok(()) => Ok(()),
             Err(err) => {
                 if let error::DialPeer::AlreadyConnected(
@@ -691,7 +696,8 @@ impl Net {
             add_peers,
             migrate_to_canonical,
         )?;
-        let verified_peers = VerifiedPeers::create(env, &mut rwtxn)?;
+        let verified_reachable_peers =
+            VerifiedReachablePeers::create(env, &mut rwtxn)?;
         version.put(&mut rwtxn, &(), &*VERSION)?;
         rwtxn.commit().map_err(RwTxnError::from)?;
         let magic_bytes = magic_bytes_override
@@ -721,11 +727,16 @@ impl Net {
             peer_info_tx,
             discovery_pool: Arc::new(Mutex::new(DiscoveryPool::default())),
             known_peers,
-            verified_peers,
+            verified_reachable_peers,
             _version: version,
         };
-        let driver =
-            Driver::new(net.clone(), peer_info_rx, driver_cmd_rx, driver_rng);
+        let driver = Driver::new(
+            net.clone(),
+            env.clone(),
+            peer_info_rx,
+            driver_cmd_rx,
+            driver_rng,
+        );
         Ok((net, driver))
     }
 

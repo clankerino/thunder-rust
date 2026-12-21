@@ -48,7 +48,8 @@ pub mod node {
         async fn connect_peer(&self, addr: PeerAddress) -> RpcResult<()>;
 
         /// Disconnect an active peer connection without modifying `known_peers`
-        /// or `verified_peers`. Returns `true` if a connection was terminated.
+        /// or `verified_reachable_peers`. Returns `true` if a connection was
+        /// terminated.
         #[method(name = "disconnect_peer")]
         async fn disconnect_peer(
             &self,

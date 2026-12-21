@@ -1,8 +1,8 @@
 //! The discoverer learns about `initial_peer` in the introducer's initial
 //! `GetPeers` reply and about `late_peer` in a subsequent announcement, then
 //! restarts without the introducer to verify that it reconnects to both from
-//! `verified_peers` and discovers `inbound_peer` (which only dialed outbound
-//! and announced listening).
+//! `verified_reachable_peers` and discovers `inbound_peer` (which only dialed
+//! outbound and announced listening).
 
 use std::{net::SocketAddr, time::Duration};
 
@@ -256,7 +256,7 @@ async fn peer_exchange_task(
     let () = wait_for_connection(&inbound_peer, &late_peer).await?;
 
     // Restart the discoverer: it should reconnect to initial_peer and late_peer
-    // from verified_peers, and learn inbound_peer via GetPeers.
+    // from verified_reachable_peers, and learn inbound_peer via GetPeers.
     let discoverer = stopped_discoverer.start(res_tx).await?;
     let () = wait_for_connection(&discoverer, &initial_peer).await?;
     let () = wait_for_connection(&discoverer, &late_peer).await?;

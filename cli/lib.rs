@@ -77,7 +77,7 @@ pub enum Command {
         mainchain_fee_sats: u64,
     },
     /// Disconnect an active peer connection without modifying `known_peers`
-    /// or `verified_peers`.
+    /// or `verified_reachable_peers`.
     DisconnectPeer { addr: SocketAddr },
     /// Format a deposit address
     FormatDepositAddress { address: Address },

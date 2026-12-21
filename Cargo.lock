@@ -6606,7 +6606,6 @@ dependencies = [
  "tracing",
  "transitive",
  "url",
- "uuid",
 ]
 
 [[package]]

@@ -7,10 +7,7 @@ use futures::channel::mpsc::UnboundedSender;
 use sneed::{EnvError, RoTxn, RwTxnError};
 
 use crate::{
-    net::{
-        ConnectionKey, PeerConnectionMessage, PeerRequest, PeerResponse,
-        peer_message,
-    },
+    net::{ConnectionKey, PeerConnectionMessage, peer_message},
     node::{
         error::net_task::Error,
         net_task::{DescendantTips, NetTaskContext, NewTipReadyMessage},
@@ -185,13 +182,12 @@ fn notify_new_tips_after_block(
     Ok(())
 }
 
-fn handle_block_response(
+pub(in crate::node::net_task) fn handle_block(
     ctxt: &NetTaskContext,
     descendant_tips: &mut DescendantTips,
     new_tip_ready_tx: &UnboundedSender<NewTipReadyMessage>,
     key: ConnectionKey,
     req: peer_message::GetBlockRequest,
-    resp: &PeerResponse,
     block: &Block,
 ) -> Result<(), Error> {
     let block_hash = req.block_hash;
@@ -203,7 +199,7 @@ fn handle_block_response(
         tracing::warn!(
             %key,
             ?req,
-            ?resp,
+            ?block,
             "Invalid response from peer; unexpected block hash"
         );
         return disconnect_invalid_responder(ctxt, key);
@@ -274,7 +270,7 @@ fn store_headers(
     Ok(())
 }
 
-fn handle_headers_response(
+pub(in crate::node::net_task) fn handle_headers(
     ctxt: &NetTaskContext,
     key: ConnectionKey,
     req: peer_message::GetHeadersRequest,
@@ -341,90 +337,4 @@ fn handle_headers_response(
     let message = PeerConnectionMessage::Headers(peer_state_id);
     let _: bool = ctxt.net.push_internal_message(message, key);
     Ok(())
-}
-
-pub(in crate::node::net_task) fn handle(
-    ctxt: &NetTaskContext,
-    descendant_tips: &mut DescendantTips,
-    new_tip_ready_tx: &UnboundedSender<NewTipReadyMessage>,
-    key: ConnectionKey,
-    resp: PeerResponse,
-    req: PeerRequest,
-) -> Result<(), Error> {
-    tracing::debug!(?req, ?resp, "starting response handler");
-    match (req, resp) {
-        (
-            PeerRequest::GetBlock(
-                req @ peer_message::GetBlockRequest {
-                    descendant_tip: Some(_),
-                    peer_state_id: Some(_),
-                    ..
-                },
-            ),
-            ref resp @ PeerResponse::Block(ref block),
-        ) => handle_block_response(
-            ctxt,
-            descendant_tips,
-            new_tip_ready_tx,
-            key,
-            req,
-            resp,
-            block,
-        ),
-        (
-            PeerRequest::GetBlock(peer_message::GetBlockRequest {
-                block_hash: req_block_hash,
-                descendant_tip: Some(_),
-                ancestor: _,
-                peer_state_id: Some(_),
-            }),
-            PeerResponse::NoBlock {
-                block_hash: resp_block_hash,
-            },
-        ) if req_block_hash == resp_block_hash => Ok(()),
-        (
-            PeerRequest::GetHeaders(
-                req @ peer_message::GetHeadersRequest {
-                    height: Some(_),
-                    peer_state_id: Some(_),
-                    ..
-                },
-            ),
-            PeerResponse::Headers(headers),
-        ) => handle_headers_response(ctxt, key, req, headers),
-        (
-            PeerRequest::GetHeaders(peer_message::GetHeadersRequest {
-                start: _,
-                end,
-                height: _,
-                peer_state_id: _,
-            }),
-            PeerResponse::NoHeader { block_hash },
-        ) if end == block_hash => Ok(()),
-        (
-            PeerRequest::PushTransaction(
-                peer_message::PushTransactionRequest { transaction: _ },
-            ),
-            PeerResponse::TransactionAccepted(_),
-        ) => Ok(()),
-        (
-            PeerRequest::PushTransaction(
-                peer_message::PushTransactionRequest { transaction: _ },
-            ),
-            PeerResponse::TransactionRejected(_),
-        ) => Ok(()),
-        (
-            req @ (PeerRequest::AnnounceListening
-            | PeerRequest::AnnouncePeer(_)
-            | PeerRequest::GetBlock(_)
-            | PeerRequest::GetHeaders(_)
-            | PeerRequest::GetPeers(_)
-            | PeerRequest::PushTransaction(_)),
-            resp,
-        ) => {
-            // Invalid response
-            tracing::warn!(%key, ?req, ?resp,"Invalid response from peer");
-            disconnect_invalid_responder(ctxt, key)
-        }
-    }
 }
