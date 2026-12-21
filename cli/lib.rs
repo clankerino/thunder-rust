@@ -259,8 +259,8 @@ where
             format!("{txid}")
         }
         Command::DisconnectPeer { addr } => {
-            let () = rpc_client.disconnect_peer(addr).await?;
-            String::default()
+            let disconnected = rpc_client.disconnect_peer(addr).await?;
+            format!("{disconnected}")
         }
         Command::FormatDepositAddress { address } => {
             rpc_client.format_deposit_address(address).await?

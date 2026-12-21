@@ -1,5 +1,6 @@
 use std::{
     collections::HashMap,
+    net::SocketAddr,
     num::NonZeroUsize,
     sync::{
         Arc,
@@ -20,7 +21,7 @@ use uuid::Uuid;
 
 use crate::{
     archive::Archive,
-    net::CanonicalSocketAddr,
+    net::{CanonicalPeerAddress, CanonicalSocketAddr},
     state::State,
     types::{
         AuthorizedTransaction, Hash, Network, Tip, Version, hash,
@@ -466,9 +467,9 @@ impl AtomicStatus {
 
 /// Identifies a specific connection instance to a canonical peer address.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub(in crate::net) struct ConnectionKey {
-    pub addr: CanonicalSocketAddr,
-    pub id: Uuid,
+pub struct ConnectionKey {
+    pub(in crate::net) addr: CanonicalSocketAddr,
+    pub(in crate::net) id: Uuid,
 }
 
 impl ConnectionKey {
@@ -477,6 +478,10 @@ impl ConnectionKey {
             addr,
             id: Uuid::now_v7(),
         }
+    }
+
+    pub fn addr(&self) -> SocketAddr {
+        self.addr.socket_addr()
     }
 }
 
@@ -492,13 +497,16 @@ pub(in crate::net) enum DialAttempt {
     Reconnect,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(in crate::net) enum DialSource {
     Discovered,
-    Known { attempt: DialAttempt },
+    Known {
+        attempt: DialAttempt,
+        peer_addr: CanonicalPeerAddress,
+    },
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(in crate::net) enum ConnectionDirection {
     Inbound,
     Outbound { source: DialSource },
@@ -587,18 +595,6 @@ impl ConnectionHandle {
             } => false,
             ConnectionDirection::Outbound {
                 source: DialSource::Discovered,
-            } => true,
-        }
-    }
-
-    pub(in crate::net) fn eligible_for_reconnect(&self) -> bool {
-        match self.direction {
-            ConnectionDirection::Inbound
-            | ConnectionDirection::Outbound {
-                source: DialSource::Discovered,
-            } => false,
-            ConnectionDirection::Outbound {
-                source: DialSource::Known { .. },
             } => true,
         }
     }

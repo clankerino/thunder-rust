@@ -23,13 +23,13 @@ use tokio_stream::wrappers::IntervalStream;
 
 use crate::{
     net::{
-        CanonicalSocketAddr, ConnectionKey, DialAttempt, DialOutcome, Net,
-        canonical_peer_addr, error,
+        CanonicalPeerAddress, CanonicalSocketAddr, ConnectionDirection,
+        ConnectionKey, DialAttempt, DialOutcome, DialSource, Net, error,
         peer::{self, error::Recoverable as _},
         peer_exchange::{
-            ExchangeableSocketAddr, MAX_CONCURRENT_DISCOVERED_DIALS,
+            ExchangeableSocketAddr, MAX_CONCURRENT_DISCOVERED_DIALS, NetGroup,
         },
-        resolve_peer_address,
+        resolve_peer_address_for_families,
     },
     types::net::{PeerAddress, ResolvedPeerAddress},
     util::{ErrorChain, join_set},
@@ -105,7 +105,7 @@ enum PendingDialTarget {
 #[derive(Debug)]
 pub(in crate::net) struct PendingDialReady {
     id: u64,
-    peer_addr: PeerAddress,
+    peer_addr: CanonicalPeerAddress,
     target: PendingDialTarget,
 }
 
@@ -118,8 +118,8 @@ pub(in crate::net) enum DialerEvent {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum DialBatchOutcome {
+    CapacityReached,
     Completed { dialed: usize },
-    SlotsFull,
 }
 
 struct RefillCandidates {
@@ -131,9 +131,9 @@ pub(in crate::net) struct Dialer {
     env: Env<heed::WithoutTls>,
     net: Net,
     next_dial_id: u64,
-    pending: HashMap<PeerAddress, PendingDial>,
+    pending: HashMap<CanonicalPeerAddress, PendingDial>,
     pending_spawner: join_set::Spawner<PendingDialReady>,
-    reconnect_backoff: HashMap<PeerAddress, ReconnectBackoff>,
+    reconnect_backoff: HashMap<CanonicalPeerAddress, ReconnectBackoff>,
     rng: ChaCha20Rng,
 }
 
@@ -184,10 +184,10 @@ impl Dialer {
     }
 
     fn is_pending_dial(&self, addr: CanonicalSocketAddr) -> bool {
-        self.pending.contains_key(&PeerAddress::from(addr))
+        self.pending.contains_key(&CanonicalPeerAddress::from(addr))
     }
 
-    fn cancel_pending(&mut self, peer_addr: &PeerAddress) {
+    fn cancel_pending(&mut self, peer_addr: &CanonicalPeerAddress) {
         if let Some(entry) = self.pending.remove(peer_addr) {
             entry.abort_handle.abort();
         }
@@ -201,7 +201,7 @@ impl Dialer {
 
     fn is_known_peer(
         &self,
-        peer_addr: &PeerAddress,
+        peer_addr: &CanonicalPeerAddress,
     ) -> Result<bool, error::FatalError> {
         let rotxn = self.env.read_txn().map_err(EnvError::from)?;
         Ok(self
@@ -213,24 +213,27 @@ impl Dialer {
 
     fn schedule_known_resolve(
         &mut self,
-        peer_addr: PeerAddress,
+        peer_addr: CanonicalPeerAddress,
         attempt: DialAttempt,
         kind: PendingDialKind,
         delay: Duration,
     ) {
-        let peer_addr = canonical_peer_addr(peer_addr);
         let () = self.cancel_pending(&peer_addr);
         let id = self.next_id();
         let dns_resolver = Arc::clone(&self.net.dns_resolver);
+        let ip_families = self.net.ip_families;
         let task_peer_addr = peer_addr.clone();
         if let Some(abort_handle) = self.pending_spawner.spawn(async move {
             if !delay.is_zero() {
                 tokio::time::sleep(delay).await;
             }
             tracing::trace!("resolving known peer address at {task_peer_addr}");
-            let resolved =
-                resolve_peer_address(&dns_resolver, task_peer_addr.clone())
-                    .await;
+            let resolved = resolve_peer_address_for_families(
+                &dns_resolver,
+                ip_families,
+                task_peer_addr.as_peer_address().clone(),
+            )
+            .await;
             PendingDialReady {
                 id,
                 peer_addr: task_peer_addr,
@@ -254,17 +257,18 @@ impl Dialer {
 
     fn schedule_known_resolved(
         &mut self,
-        peer_addr: PeerAddress,
+        peer_addr: CanonicalPeerAddress,
         resolved: ResolvedPeerAddress,
         attempt: DialAttempt,
         delay: Duration,
     ) {
-        let peer_addr = canonical_peer_addr(peer_addr);
         let () = self.cancel_pending(&peer_addr);
         let id = self.next_id();
         let task_peer_addr = peer_addr.clone();
         if let Some(abort_handle) = self.pending_spawner.spawn(async move {
-            tokio::time::sleep(delay).await;
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
             PendingDialReady {
                 id,
                 peer_addr: task_peer_addr,
@@ -284,7 +288,7 @@ impl Dialer {
 
     fn next_reconnect_delay(
         &mut self,
-        peer_addr: PeerAddress,
+        peer_addr: CanonicalPeerAddress,
         now: Instant,
     ) -> Duration {
         if !self.reconnect_backoff.contains_key(&peer_addr)
@@ -313,11 +317,10 @@ impl Dialer {
 
     fn schedule_known_retry(
         &mut self,
-        peer_addr: PeerAddress,
+        peer_addr: CanonicalPeerAddress,
         resolved: Option<ResolvedPeerAddress>,
         now: Instant,
     ) -> Result<(), error::FatalError> {
-        let peer_addr = canonical_peer_addr(peer_addr);
         if !self.is_known_peer(&peer_addr)? {
             return Ok(());
         }
@@ -327,7 +330,7 @@ impl Dialer {
             ?delay,
             "reconnecting to peer after delay"
         );
-        match (&peer_addr.host, resolved) {
+        match (peer_addr.host(), resolved) {
             (url::Host::Domain(_), _) | (_, None) => {
                 let () = self.schedule_known_resolve(
                     peer_addr,
@@ -350,7 +353,7 @@ impl Dialer {
 
     /// Enqueue DNS resolution tasks for all configured `known_peers`.
     pub(in crate::net) fn start(&mut self) -> Result<(), error::FatalError> {
-        let known_peers: Vec<PeerAddress> = {
+        let known_peers: Vec<CanonicalPeerAddress> = {
             let rotxn = self.env.read_txn().map_err(EnvError::from)?;
             self.net
                 .known_peers
@@ -396,8 +399,12 @@ impl Dialer {
                 Ok(Ok(DialOutcome::Started)) => {
                     dialed += 1;
                 }
-                Ok(Ok(DialOutcome::OutboundSlotsFull)) => {
-                    return Ok(DialBatchOutcome::SlotsFull);
+                Ok(Ok(DialOutcome::DuplicateNetGroup)) => {}
+                Ok(Ok(
+                    DialOutcome::ConcurrentDialLimitReached
+                    | DialOutcome::OutboundSlotsFull,
+                )) => {
+                    return Ok(DialBatchOutcome::CapacityReached);
                 }
                 Ok(Err(non_fatal_err)) => {
                     let non_fatal_err: <error::DialPeer as Split>::Jfyi =
@@ -407,6 +414,15 @@ impl Dialer {
                         "failed to dial discovered peer: {:#}",
                         ErrorChain::new(&non_fatal_err),
                     );
+                    match non_fatal_err {
+                        error::JfyiDialPeer::CidsExhausted => {
+                            return Ok(DialBatchOutcome::CapacityReached);
+                        }
+                        error::JfyiDialPeer::AlreadyConnected(_)
+                        | error::JfyiDialPeer::InvalidRemoteAddress(_)
+                        | error::JfyiDialPeer::InvalidServerName(_)
+                        | error::JfyiDialPeer::UnspecifiedPeerIp(_) => {}
+                    }
                 }
                 Err(fatal_err) => {
                     let peer_addr = PeerAddress::from(addr);
@@ -448,6 +464,19 @@ impl Dialer {
         {
             return Ok(None);
         }
+        let outbound_netgroups: HashSet<NetGroup> = active_peers_read
+            .iter()
+            .filter_map(|(&peer_addr, handle)| {
+                if !handle.is_outbound() {
+                    return None;
+                }
+                match NetGroup::from_addr(peer_addr) {
+                    NetGroup::Loopback => None,
+                    group @ (NetGroup::Ipv4Prefix(_)
+                    | NetGroup::Ipv6Prefix(_)) => Some(group),
+                }
+            })
+            .collect();
         let filter_candidates = |candidates: HashSet<CanonicalSocketAddr>| -> Result<
             Vec<CanonicalSocketAddr>,
             DbError,
@@ -460,7 +489,15 @@ impl Dialer {
                     continue;
                 };
                 let canonical = exchangeable.addr();
-                if self.is_pending_dial(canonical)
+                let duplicate_netgroup = match NetGroup::from_addr(canonical) {
+                    NetGroup::Loopback => false,
+                    group @ (NetGroup::Ipv4Prefix(_)
+                    | NetGroup::Ipv6Prefix(_)) => {
+                        outbound_netgroups.contains(&group)
+                    }
+                };
+                if duplicate_netgroup
+                    || self.is_pending_dial(canonical)
                     || self
                         .net
                         .known_peers
@@ -526,8 +563,8 @@ impl Dialer {
             reserved_outbound_slots,
             now,
         )? {
+            DialBatchOutcome::CapacityReached => return Ok(()),
             DialBatchOutcome::Completed { dialed } => dialed,
-            DialBatchOutcome::SlotsFull => return Ok(()),
         };
         if dialed >= dial_budget {
             return Ok(());
@@ -538,10 +575,10 @@ impl Dialer {
             reserved_outbound_slots,
             now,
         )? {
+            DialBatchOutcome::CapacityReached => return Ok(()),
             DialBatchOutcome::Completed {
                 dialed: untried_dialed,
             } => dialed += untried_dialed,
-            DialBatchOutcome::SlotsFull => return Ok(()),
         }
         if dialed >= dial_budget {
             return Ok(());
@@ -557,7 +594,7 @@ impl Dialer {
 
     fn dial_known_resolved(
         &mut self,
-        peer_addr: PeerAddress,
+        peer_addr: CanonicalPeerAddress,
         resolved: ResolvedPeerAddress,
         attempt: DialAttempt,
         is_startup: bool,
@@ -579,9 +616,34 @@ impl Dialer {
                 let non_fatal_err: <error::DialPeer as Split>::Jfyi =
                     non_fatal_err;
                 match non_fatal_err {
-                    error::JfyiDialPeer::AlreadyConnected(_) => {}
+                    error::JfyiDialPeer::AlreadyConnected(
+                        error::AlreadyConnected(existing),
+                    ) => {
+                        let () = self.net.promote_active_peer_to_known(
+                            CanonicalSocketAddr::new(existing),
+                            peer_addr,
+                        );
+                    }
+                    error::JfyiDialPeer::CidsExhausted => {
+                        tracing::warn!(
+                            %peer_addr,
+                            "failed to dial known peer: {:#}",
+                            ErrorChain::new(&non_fatal_err),
+                        );
+                        let () = self.schedule_known_retry(
+                            peer_addr,
+                            Some(resolved),
+                            now,
+                        )?;
+                    }
+                    error::JfyiDialPeer::InvalidServerName(_) => {
+                        tracing::error!(
+                            %peer_addr,
+                            "failed to dial known peer: {:#}",
+                            ErrorChain::new(&non_fatal_err),
+                        );
+                    }
                     error::JfyiDialPeer::InvalidRemoteAddress(_)
-                    | error::JfyiDialPeer::InvalidServerName(_)
                     | error::JfyiDialPeer::UnspecifiedPeerIp(_) => {
                         tracing::error!(
                             %peer_addr,
@@ -595,10 +657,10 @@ impl Dialer {
                                 peer_addr,
                                 next_resolved,
                                 attempt,
-                                Self::RECONNECT_DELAY,
+                                Duration::ZERO,
                             );
                         } else {
-                            match peer_addr.host {
+                            match peer_addr.host() {
                                 url::Host::Domain(_) => {
                                     let () = self.schedule_known_retry(
                                         peer_addr, None, now,
@@ -615,7 +677,7 @@ impl Dialer {
                 Ok(())
             }
             Err(fatal_err) => Err(error::FatalError::DialPeer {
-                peer_addr,
+                peer_addr: peer_addr.into_peer_address(),
                 source: fatal_err.into(),
             }),
         }
@@ -701,11 +763,12 @@ impl Dialer {
     ) -> Result<(), error::FatalError> {
         let now = Instant::now();
         let inserted = self.net.add_untried_peers(
+            &self.env,
             from_peer,
             candidates,
             now,
             &mut self.rng,
-        );
+        )?;
         if inserted > 0 {
             let () = self.refill(now)?;
         }
@@ -727,66 +790,88 @@ impl Dialer {
         let Some(handle) = self.net.remove_active_peer_if(key) else {
             return Ok(());
         };
-        let eligible_for_reconnect = handle.eligible_for_reconnect();
-        let outbound = handle.is_outbound();
-        let is_discovered_outbound = handle.is_discovered_outbound();
+        let direction = handle.direction.clone();
+        let heartbeat_verified = handle.heartbeat_verified();
         let received_msg_successfully = handle.received_msg_successfully();
         drop(handle);
-        // Leave reconnecting to the dialer. An inbound peer's source
-        // address may be a NAT mapping rather than a listening endpoint.
-        if !outbound {
-            tracing::debug!(
-                %key,
-                "inbound peer disconnected, not reconnecting"
-            );
-            return Ok(());
-        }
         let may_reconnect = err.may_reconnect();
         let now = Instant::now();
-        if is_discovered_outbound {
-            if !may_reconnect {
-                let () =
-                    self.net.forget_discovered_peer(&self.env, key.addr)?;
-            } else {
-                let () = self
-                    .net
-                    .discovery_pool
-                    .lock()
-                    .record_cooldown(key.addr, now);
-            }
-            let () = self.refill(now)?;
-            return Ok(());
-        }
-        let peer_addr = canonical_peer_addr(
-            resolved_peer_addr.as_peer_address().to_owned(),
-        );
-        if !may_reconnect {
-            let () = self.cancel_pending(&peer_addr);
-            let _removed = self.reconnect_backoff.remove(&peer_addr);
-            let () = self.refill(now)?;
-            return Ok(());
-        }
-        if !received_msg_successfully
-            && let (_, Some(next_resolved_addr)) =
-                resolved_peer_addr.clone().pop_first_ip_addr()
-        {
-            if self.is_known_peer(&peer_addr)? {
-                let () = self.schedule_known_resolved(
-                    peer_addr,
-                    next_resolved_addr,
-                    DialAttempt::Initial,
-                    Self::RECONNECT_DELAY,
+        match direction {
+            ConnectionDirection::Inbound => {
+                if !may_reconnect {
+                    let () =
+                        self.net.forget_discovered_peer(&self.env, key.addr)?;
+                }
+                // Leave reconnecting to the dialer. An inbound peer's source
+                // address may be a NAT mapping rather than a listening
+                // endpoint.
+                tracing::debug!(
+                    %key,
+                    "inbound peer disconnected, not reconnecting"
                 );
+                Ok(())
             }
-        } else if eligible_for_reconnect {
-            let () = self.schedule_known_retry(
-                peer_addr,
-                Some(resolved_peer_addr),
-                now,
-            )?;
+            ConnectionDirection::Outbound {
+                source: DialSource::Discovered,
+            } => {
+                let fallback = CanonicalPeerAddress::from(key.addr);
+                if self.is_known_peer(&fallback)? {
+                    if !may_reconnect {
+                        let () = self
+                            .net
+                            .forget_discovered_peer(&self.env, key.addr)?;
+                        let () = self.cancel_pending(&fallback);
+                        let _removed = self.reconnect_backoff.remove(&fallback);
+                    } else {
+                        let () =
+                            self.schedule_known_retry(fallback, None, now)?;
+                    }
+                } else if !may_reconnect {
+                    let () =
+                        self.net.forget_discovered_peer(&self.env, key.addr)?;
+                } else if !heartbeat_verified {
+                    let () = self.net.record_discovered_dial_failure(
+                        &self.env, key.addr, now,
+                    )?;
+                } else {
+                    let () = self
+                        .net
+                        .discovery_pool
+                        .lock()
+                        .record_cooldown(key.addr, now);
+                }
+                let () = self.refill(now)?;
+                Ok(())
+            }
+            ConnectionDirection::Outbound {
+                source: DialSource::Known { peer_addr, .. },
+            } => {
+                if !may_reconnect {
+                    let () = self.cancel_pending(&peer_addr);
+                    let _removed = self.reconnect_backoff.remove(&peer_addr);
+                } else if !received_msg_successfully
+                    && let (_, Some(next_resolved_addr)) =
+                        resolved_peer_addr.clone().pop_first_ip_addr()
+                {
+                    if self.is_known_peer(&peer_addr)? {
+                        let () = self.schedule_known_resolved(
+                            peer_addr,
+                            next_resolved_addr,
+                            DialAttempt::Initial,
+                            Self::RECONNECT_DELAY,
+                        );
+                    }
+                } else {
+                    let () = self.schedule_known_retry(
+                        peer_addr,
+                        Some(resolved_peer_addr),
+                        now,
+                    )?;
+                }
+                let () = self.refill(now)?;
+                Ok(())
+            }
         }
-        let () = self.refill(now)?;
-        Ok(())
     }
 
     pub(in crate::net) fn on_peer_closed(
@@ -796,21 +881,48 @@ impl Dialer {
         let Some(handle) = self.net.remove_active_peer_if(key) else {
             return Ok(());
         };
-        let is_discovered_outbound = handle.is_discovered_outbound();
-        let was_outbound = handle.is_outbound();
+        let direction = handle.direction.clone();
+        let heartbeat_verified = handle.heartbeat_verified();
         drop(handle);
         let now = Instant::now();
-        if is_discovered_outbound {
-            let () = self
-                .net
-                .discovery_pool
-                .lock()
-                .record_cooldown(key.addr, now);
+        match direction {
+            ConnectionDirection::Inbound => Ok(()),
+            ConnectionDirection::Outbound {
+                source: DialSource::Discovered,
+            } => {
+                let fallback = CanonicalPeerAddress::from(key.addr);
+                if self.is_known_peer(&fallback)? {
+                    let () = self.schedule_known_retry(fallback, None, now)?;
+                } else if !heartbeat_verified {
+                    let () = self.net.record_discovered_dial_failure(
+                        &self.env, key.addr, now,
+                    )?;
+                } else {
+                    let () = self
+                        .net
+                        .discovery_pool
+                        .lock()
+                        .record_cooldown(key.addr, now);
+                }
+                let () = self.refill(now)?;
+                Ok(())
+            }
+            ConnectionDirection::Outbound {
+                source: DialSource::Known { peer_addr, .. },
+            } => {
+                let () = self.schedule_known_retry(peer_addr, None, now)?;
+                let () = self.refill(now)?;
+                Ok(())
+            }
         }
-        if was_outbound {
-            let () = self.refill(now)?;
-        }
-        Ok(())
+    }
+
+    pub(in crate::net) fn on_peer_connected(
+        &mut self,
+        peer_addr: CanonicalPeerAddress,
+    ) {
+        let () = self.cancel_pending(&peer_addr);
+        let _removed = self.reconnect_backoff.remove(&peer_addr);
     }
 
     pub(in crate::net) fn on_peer_disconnected(
@@ -823,18 +935,19 @@ impl Dialer {
         Ok(())
     }
 
-    pub(in crate::net) fn on_peer_forgotten(&mut self, peer_addr: PeerAddress) {
-        let peer_addr = canonical_peer_addr(peer_addr);
+    pub(in crate::net) fn on_peer_forgotten(
+        &mut self,
+        peer_addr: CanonicalPeerAddress,
+    ) {
         let () = self.cancel_pending(&peer_addr);
         let _removed = self.reconnect_backoff.remove(&peer_addr);
     }
 
     pub(in crate::net) fn on_peer_rejected(
         &mut self,
-        addr: CanonicalSocketAddr,
+        peer_addr: CanonicalPeerAddress,
         was_outbound: bool,
     ) -> Result<(), error::FatalError> {
-        let peer_addr = PeerAddress::from(addr);
         let () = self.cancel_pending(&peer_addr);
         let _removed = self.reconnect_backoff.remove(&peer_addr);
         if was_outbound {

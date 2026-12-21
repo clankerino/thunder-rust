@@ -95,6 +95,9 @@ pub enum DialPeer {
     #[error(transparent)]
     #[fatal(false)]
     AlreadyConnected(#[from] AlreadyConnected),
+    #[error("quinn connection IDs exhausted")]
+    #[fatal(false)]
+    CidsExhausted,
     #[error("quinn connect error")]
     #[fatal(true)]
     Endpoint(#[source] quinn::ConnectError),
@@ -114,8 +117,8 @@ pub enum DialPeer {
 impl From<quinn::ConnectError> for DialPeer {
     fn from(err: quinn::ConnectError) -> Self {
         match err {
-            quinn::ConnectError::CidsExhausted
-            | quinn::ConnectError::EndpointStopping
+            quinn::ConnectError::CidsExhausted => Self::CidsExhausted,
+            quinn::ConnectError::EndpointStopping
             | quinn::ConnectError::NoDefaultClientConfig
             | quinn::ConnectError::UnsupportedVersion => Self::Endpoint(err),
             quinn::ConnectError::InvalidRemoteAddress(addr) => {
@@ -137,6 +140,9 @@ pub enum ConnectPeer {
     #[error("database error")]
     #[fatal(true)]
     DbPut(#[source] Box<db::Put>),
+    #[error("failed to create db write txn")]
+    #[fatal(true)]
+    DbWriteTxn(#[source] Box<env::WriteTxn>),
     #[error(transparent)]
     #[fatal(forward)]
     Dial(#[from] DialPeer),
@@ -145,6 +151,12 @@ pub enum ConnectPeer {
 impl From<db::Put> for ConnectPeer {
     fn from(err: db::Put) -> Self {
         Self::DbPut(Box::new(err))
+    }
+}
+
+impl From<env::WriteTxn> for ConnectPeer {
+    fn from(err: env::WriteTxn) -> Self {
+        Self::DbWriteTxn(Box::new(err))
     }
 }
 

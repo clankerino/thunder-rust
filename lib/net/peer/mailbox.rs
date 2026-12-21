@@ -9,8 +9,8 @@ use std::{
 };
 
 use futures::{
-    Stream, StreamExt as _, TryFutureExt as _,
-    channel::mpsc,
+    FutureExt as _, Stream, StreamExt as _, TryFutureExt as _,
+    channel::{mpsc, oneshot},
     stream::{self, BoxStream, Fuse, SelectAll},
 };
 use quinn::SendStream;
@@ -56,10 +56,12 @@ pub enum MailboxItem {
     Error(Error),
     /// Response computed on owned task set
     ForwardResponse(ForwardResponseItem),
-    /// Internal messages from the connection task / net task / node
-    InternalMessage(InternalMessage),
     /// Signals that a heartbeat message should be sent to the peer
     Heartbeat,
+    /// Signals that the peer's initial heartbeat passed verification
+    HeartbeatVerified,
+    /// Internal messages from the connection task / net task / node
+    InternalMessage(InternalMessage),
     /// Request received from peer
     PeerRequest((RequestMessage, SendStream)),
     /// Response received from peer
@@ -117,6 +119,7 @@ impl Receiver {
         self,
         connection: Connection,
         received_msg_successfully: &Arc<AtomicBool>,
+        heartbeat_verified_rx: oneshot::Receiver<()>,
     ) -> impl Stream<Item = MailboxItem> + Unpin {
         let Self {
             internal_message_rx,
@@ -126,6 +129,10 @@ impl Receiver {
             request_queue_err_rx,
         } = self;
         let (peer_response_tx, peer_response_rx) = mpsc::unbounded();
+        let heartbeat_verified_stream =
+            heartbeat_verified_rx.into_stream().filter_map(async |res| {
+                res.ok().map(|()| MailboxItem::HeartbeatVerified)
+            });
         let internal_message_stream =
             internal_message_rx.map(MailboxItem::InternalMessage);
         let blocking_task_queue_stream =
@@ -196,6 +203,7 @@ impl Receiver {
             heartbeat: heartbeat_stream.fuse(),
             blocking_task_queue: blocking_task_queue_stream.boxed(),
             others: stream::select_all([
+                heartbeat_verified_stream.boxed(),
                 internal_message_stream.boxed(),
                 forward_response_stream.boxed(),
                 send_response_stream.boxed(),

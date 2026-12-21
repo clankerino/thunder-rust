@@ -3,8 +3,12 @@
 use std::sync::{Arc, atomic::AtomicBool};
 
 use bitcoin::hashes::Hash as _;
-use futures::{StreamExt as _, channel::mpsc};
+use futures::{
+    StreamExt as _,
+    channel::{mpsc, oneshot},
+};
 use hashlink::LinkedHashMap;
+use quinn::SendStream;
 use rand::rngs::ChaCha20Rng;
 use sneed::{EnvError, RoTxn};
 
@@ -43,11 +47,23 @@ const MAX_UNKNOWN_MAINCHAIN_TIP_HEARTBEATS: usize = 16;
 
 type PeerStateChanged = bool;
 
+#[derive(Debug)]
+enum InboundGetPeersState {
+    NotRequested,
+    PendingVerification(SendStream),
+    Served,
+}
+
 /// Direction-specific connection task state.
 #[derive(Debug)]
 enum DirectionalTaskState {
-    /// Inbound connection: may serve at most one `GetPeers` request.
-    Inbound { can_serve_get_peers: bool },
+    /// Inbound connection: may serve at most one `GetPeers` request once the
+    /// peer's initial heartbeat has been verified.
+    Inbound {
+        get_peers: InboundGetPeersState,
+        pending_announce_listening: bool,
+        pending_peer_exchange: bool,
+    },
     /// Outbound connection.
     Outbound,
 }
@@ -165,6 +181,7 @@ pub(in crate::net::peer::task) struct TaskRunner {
     pub ctxt: Arc<ConnectionContext>,
     /// `True` once the first heartbeat passes peer state checks
     pub heartbeat_verified: Arc<AtomicBool>,
+    pub heartbeat_verified_tx: Option<oneshot::Sender<()>>,
     pub info_tx: mpsc::UnboundedSender<Info>,
     /// Sender for the task's mailbox
     pub mailbox_tx: mailbox::Sender,
@@ -299,13 +316,17 @@ impl ConnectionTask {
         let peer_addr = connection.addr();
         let directional_state = match connection.inner.side() {
             quinn::Side::Server => DirectionalTaskState::Inbound {
-                can_serve_get_peers: true,
+                get_peers: InboundGetPeersState::NotRequested,
+                pending_announce_listening: false,
+                pending_peer_exchange: false,
             },
             quinn::Side::Client => DirectionalTaskState::Outbound,
         };
+        let (heartbeat_verified_tx, heartbeat_verified_rx) = oneshot::channel();
         let mut runner = TaskRunner {
             ctxt: Arc::new(ctxt),
             heartbeat_verified,
+            heartbeat_verified_tx: Some(heartbeat_verified_tx),
             info_tx,
             mailbox_tx,
             peer_addr,
@@ -316,8 +337,11 @@ impl ConnectionTask {
             },
             status,
         };
-        let mut mailbox_stream =
-            mailbox_rx.into_stream(connection, &received_msg_successfully);
+        let mut mailbox_stream = mailbox_rx.into_stream(
+            connection,
+            &received_msg_successfully,
+            heartbeat_verified_rx,
+        );
         while let Some(mailbox_item) = mailbox_stream.next().await {
             match mailbox_item {
                 MailboxItem::Error(err) => return Err(err.into()),
@@ -343,6 +367,9 @@ impl ConnectionTask {
                 }
                 MailboxItem::Heartbeat => {
                     let () = runner.send_heartbeat()?;
+                }
+                MailboxItem::HeartbeatVerified => {
+                    let () = runner.handle_heartbeat_verified().await?;
                 }
                 MailboxItem::PeerRequest((request, response_tx)) => {
                     let () = runner

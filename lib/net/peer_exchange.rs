@@ -154,7 +154,7 @@ impl ExchangeableSocketAddr {
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-enum NetGroup {
+pub(in crate::net) enum NetGroup {
     Ipv4Prefix([u8; 2]),
     Ipv6Prefix([u16; 2]),
     /// Loopback addresses (regtest only) are exempt from per-subnet limits.
@@ -162,7 +162,7 @@ enum NetGroup {
 }
 
 impl NetGroup {
-    fn from_addr(addr: CanonicalSocketAddr) -> Self {
+    pub(in crate::net) fn from_addr(addr: CanonicalSocketAddr) -> Self {
         let ip = addr.ip();
         if ip.is_loopback() {
             return Self::Loopback;
@@ -186,30 +186,42 @@ struct UntriedPeer {
     source_group: NetGroup,
 }
 
-/// Bounded cooldown map for recently attempted peer addresses.
+#[derive(Clone, Copy, Debug)]
+struct CooldownEntry {
+    failed_attempts: u8,
+    last_attempt: Instant,
+}
+
+/// Bounded cooldown map with exponential backoff for recently attempted peer
+/// addresses.
 #[derive(Debug, Default)]
 struct AttemptCooldown {
-    attempts: HashMap<CanonicalSocketAddr, Instant>,
+    attempts: HashMap<CanonicalSocketAddr, CooldownEntry>,
 }
 
 impl AttemptCooldown {
-    const DURATION: Duration = Duration::from_secs(5 * 60);
+    const BASE_DURATION: Duration = Duration::from_secs(5 * 60);
+    const MAX_BACKOFF_EXP: u32 = 6;
     const MAX_ENTRIES: usize = 1024;
 
+    const fn cooldown_duration(failed_attempts: u8) -> Duration {
+        let exp = failed_attempts.saturating_sub(1);
+        let shift = if (exp as u32) < Self::MAX_BACKOFF_EXP {
+            exp as u32
+        } else {
+            Self::MAX_BACKOFF_EXP
+        };
+        Self::BASE_DURATION.saturating_mul(1u32 << shift)
+    }
+
     fn prune_expired(&mut self, now: Instant) {
-        self.attempts.retain(|_, attempted_at| {
-            now.saturating_duration_since(*attempted_at) < Self::DURATION
+        self.attempts.retain(|_, entry| {
+            now.saturating_duration_since(entry.last_attempt)
+                < Self::cooldown_duration(entry.failed_attempts)
         });
     }
 
-    fn is_active(&self, addr: CanonicalSocketAddr, now: Instant) -> bool {
-        self.attempts.get(&addr).is_some_and(|attempted_at| {
-            now.saturating_duration_since(*attempted_at) < Self::DURATION
-        })
-    }
-
-    fn record(&mut self, addr: CanonicalSocketAddr, now: Instant) {
-        let _prev = self.attempts.insert(addr, now);
+    fn enforce_capacity(&mut self, now: Instant) {
         if self.attempts.len() > Self::MAX_ENTRIES {
             let () = self.prune_expired(now);
         }
@@ -217,7 +229,7 @@ impl AttemptCooldown {
             let oldest = self
                 .attempts
                 .iter()
-                .min_by_key(|(_, time)| *time)
+                .min_by_key(|(_, entry)| entry.last_attempt)
                 .map(|(addr, _)| *addr);
             if let Some(oldest_addr) = oldest {
                 let _removed = self.attempts.remove(&oldest_addr);
@@ -225,6 +237,41 @@ impl AttemptCooldown {
                 break;
             }
         }
+    }
+
+    fn is_active(&self, addr: CanonicalSocketAddr, now: Instant) -> bool {
+        self.attempts.get(&addr).is_some_and(|entry| {
+            now.saturating_duration_since(entry.last_attempt)
+                < Self::cooldown_duration(entry.failed_attempts)
+        })
+    }
+
+    fn record(&mut self, addr: CanonicalSocketAddr, now: Instant) {
+        let entry = self.attempts.entry(addr).or_insert(CooldownEntry {
+            failed_attempts: 0,
+            last_attempt: now,
+        });
+        entry.last_attempt = now;
+        let () = self.enforce_capacity(now);
+    }
+
+    fn record_failure(
+        &mut self,
+        addr: CanonicalSocketAddr,
+        now: Instant,
+        count_failure: bool,
+    ) -> u8 {
+        let entry = self.attempts.entry(addr).or_insert(CooldownEntry {
+            failed_attempts: 0,
+            last_attempt: now,
+        });
+        entry.last_attempt = now;
+        if count_failure {
+            entry.failed_attempts = entry.failed_attempts.saturating_add(1);
+        }
+        let failed_attempts = entry.failed_attempts;
+        let () = self.enforce_capacity(now);
+        failed_attempts
     }
 
     fn clear(&mut self, addr: CanonicalSocketAddr) {
@@ -346,6 +393,18 @@ impl DiscoveryPool {
         }
     }
 
+    /// Record a pre-heartbeat dial failure for `addr`. When `count_failure` is
+    /// `true`, increments the consecutive failure count for exponential
+    /// backoff and returns the updated count.
+    pub(in crate::net) fn record_failure(
+        &mut self,
+        addr: CanonicalSocketAddr,
+        now: Instant,
+        count_failure: bool,
+    ) -> u8 {
+        self.cooldown.record_failure(addr, now, count_failure)
+    }
+
     /// Remove `addr` from the untried pool immediately and apply cooldown,
     /// e.g. after a permanent dial error.
     pub(in crate::net) fn reject_untried(
@@ -449,8 +508,8 @@ impl DiscoveryPool {
 
 /// Select up to [`GetPeersRequest::MAX_ADDRS_PER_RESPONSE`] addresses for a
 /// `GetPeers` response. Verified outbound peers are prioritized; remaining
-/// slots are filled from verified listening inbound peers (at most one per
-/// non-loopback [`NetGroup`]).
+/// slots are filled from verified listening inbound peers, keeping at most one
+/// address per non-loopback [`NetGroup`] across the combined response.
 pub(in crate::net) fn select_peers<R>(
     active_peers: &ActivePeers,
     network: Network,
@@ -469,37 +528,35 @@ where
             continue;
         };
         if handle.is_verified_outbound() {
-            outbound_peers.push(exchangeable.addr().socket_addr());
+            outbound_peers.push(exchangeable.addr());
         } else if handle.is_verified_listening_inbound() {
             listening_inbound_peers.push(exchangeable.addr());
         }
     }
     outbound_peers.shuffle(rng);
-    outbound_peers.truncate(GetPeersRequest::MAX_ADDRS_PER_RESPONSE);
-    let mut peers = outbound_peers;
-    if peers.len() < GetPeersRequest::MAX_ADDRS_PER_RESPONSE {
-        listening_inbound_peers.shuffle(rng);
-        let mut seen_groups = HashSet::new();
-        for addr in listening_inbound_peers {
-            if peers.len() >= GetPeersRequest::MAX_ADDRS_PER_RESPONSE {
-                break;
+    listening_inbound_peers.shuffle(rng);
+    let mut peers = Vec::with_capacity(GetPeersRequest::MAX_ADDRS_PER_RESPONSE);
+    let mut seen_groups = HashSet::new();
+    for addr in outbound_peers.into_iter().chain(listening_inbound_peers) {
+        if peers.len() >= GetPeersRequest::MAX_ADDRS_PER_RESPONSE {
+            break;
+        }
+        let keep = match NetGroup::from_addr(addr) {
+            NetGroup::Loopback => true,
+            group @ (NetGroup::Ipv4Prefix(_) | NetGroup::Ipv6Prefix(_)) => {
+                seen_groups.insert(group)
             }
-            let keep = match NetGroup::from_addr(addr) {
-                NetGroup::Loopback => true,
-                group @ (NetGroup::Ipv4Prefix(_) | NetGroup::Ipv6Prefix(_)) => {
-                    seen_groups.insert(group)
-                }
-            };
-            if keep {
-                peers.push(addr.socket_addr());
-            }
+        };
+        if keep {
+            peers.push(addr.socket_addr());
         }
     }
     peers
 }
 
 /// Persistent LMDB store of peer addresses verified via peer exchange, bounded
-/// to [`Self::MAX_PEERS`] entries evicted by oldest verification time.
+/// to [`Self::MAX_PEERS`] total entries and [`Self::MAX_PER_NETGROUP`] per
+/// non-loopback [`NetGroup`], evicted by oldest verification time.
 #[derive(Clone)]
 #[repr(transparent)]
 pub(in crate::net) struct VerifiedPeers(
@@ -509,6 +566,7 @@ pub(in crate::net) struct VerifiedPeers(
 impl VerifiedPeers {
     const DB_NAME: &str = "verified_peers";
     const MAX_PEERS: u64 = 256;
+    const MAX_PER_NETGROUP: usize = 4;
 
     pub(in crate::net) fn create(
         env: &Env<heed::WithoutTls>,
@@ -524,6 +582,34 @@ impl VerifiedPeers {
         verified_at: SystemTime,
     ) -> Result<(), DbError> {
         self.0.put(rwtxn, &addr, &verified_at)?;
+        match NetGroup::from_addr(addr) {
+            NetGroup::Loopback => {}
+            group @ (NetGroup::Ipv4Prefix(_) | NetGroup::Ipv6Prefix(_)) => {
+                loop {
+                    let mut count = 0usize;
+                    let mut oldest: Option<(CanonicalSocketAddr, SystemTime)> =
+                        None;
+                    let mut iter = self.0.iter(rwtxn)?;
+                    while let Some((peer_addr, time)) = iter.next()? {
+                        if NetGroup::from_addr(peer_addr) == group {
+                            count += 1;
+                            if oldest.is_none_or(|(_, t)| time < t) {
+                                oldest = Some((peer_addr, time));
+                            }
+                        }
+                    }
+                    drop(iter);
+                    if count <= Self::MAX_PER_NETGROUP {
+                        break;
+                    }
+                    if let Some((oldest_addr, _)) = oldest {
+                        let _: bool = self.0.delete(rwtxn, &oldest_addr)?;
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
         while self.0.len(rwtxn)? > Self::MAX_PEERS {
             let oldest =
                 self.0.iter(rwtxn)?.min_by_key(|(_, time)| Ok(*time))?;
@@ -557,13 +643,20 @@ impl VerifiedPeers {
             .map_err(DbError::from)
     }
 
-    #[cfg(test)]
-    fn contains(
+    pub(in crate::net) fn contains(
         &self,
         rotxn: &RoTxn,
         addr: CanonicalSocketAddr,
     ) -> Result<bool, DbError> {
         Ok(self.0.contains_key(rotxn, &addr)?)
+    }
+
+    pub(in crate::net) fn try_get(
+        &self,
+        rotxn: &RoTxn,
+        addr: CanonicalSocketAddr,
+    ) -> Result<Option<SystemTime>, DbError> {
+        Ok(self.0.try_get(rotxn, &addr)?)
     }
 
     #[cfg(test)]
@@ -585,6 +678,22 @@ impl Net {
         TARGET_OUTBOUND_PEERS
             .saturating_sub(outbound)
             .saturating_sub(reserved_outbound_slots)
+    }
+
+    pub(in crate::net) fn has_outbound_netgroup(
+        active_peers: &ActivePeers,
+        addr: CanonicalSocketAddr,
+    ) -> bool {
+        match NetGroup::from_addr(addr) {
+            NetGroup::Loopback => false,
+            target_group @ (NetGroup::Ipv4Prefix(_)
+            | NetGroup::Ipv6Prefix(_)) => {
+                active_peers.iter().any(|(&peer_addr, handle)| {
+                    handle.is_outbound()
+                        && NetGroup::from_addr(peer_addr) == target_group
+                })
+            }
+        }
     }
 
     pub(in crate::net) fn is_own_listen_addr(
@@ -617,8 +726,51 @@ impl Net {
         Ok(())
     }
 
+    /// Record a pre-heartbeat dial failure for a discovered peer. Applies
+    /// exponential cooldown while we have verified connectivity, and evicts
+    /// stale entries from `verified_peers` once they have failed repeatedly
+    /// after being unverified for at least 7 days.
+    pub(in crate::net) fn record_discovered_dial_failure(
+        &self,
+        env: &Env<heed::WithoutTls>,
+        addr: CanonicalSocketAddr,
+        now: Instant,
+    ) -> Result<(), error::FatalError> {
+        const MAX_VERIFIED_FAILURES: u8 = 10;
+        const MIN_VERIFIED_FAIL_AGE: Duration =
+            Duration::from_secs(7 * 24 * 60 * 60);
+        let has_verified_peer = self
+            .active_peers
+            .read()
+            .values()
+            .any(|handle| handle.heartbeat_verified());
+        let failed_attempts = self.discovery_pool.lock().record_failure(
+            addr,
+            now,
+            has_verified_peer,
+        );
+        if has_verified_peer && failed_attempts >= MAX_VERIFIED_FAILURES {
+            let is_stale_verified = {
+                let rotxn = env.read_txn().map_err(EnvError::from)?;
+                self.verified_peers.try_get(&rotxn, addr)?.is_some_and(
+                    |verified_at| {
+                        SystemTime::now()
+                            .duration_since(verified_at)
+                            .is_ok_and(|age| age >= MIN_VERIFIED_FAIL_AGE)
+                    },
+                )
+            };
+            if is_stale_verified {
+                let mut rwtxn = env.write_txn().map_err(EnvError::from)?;
+                let _: bool = self.verified_peers.delete(&mut rwtxn, addr)?;
+                rwtxn.commit().map_err(RwTxnError::from)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Forward `addr` to a bounded random subset (`ANNOUNCEMENT_FANOUT`) of
-    /// active peers that support peer exchange.
+    /// verified active peers that support peer exchange.
     fn announce_peer<R>(&self, addr: CanonicalSocketAddr, rng: &mut R)
     where
         R: rand::CryptoRng,
@@ -626,12 +778,14 @@ impl Net {
         const ANNOUNCEMENT_FANOUT: usize = 2;
         // Collect recipients under the read lock, then drop it before pushing
         // messages (which also acquires a read lock).
-        let mut recipients: Vec<CanonicalSocketAddr> = {
+        let mut recipients: Vec<ConnectionKey> = {
             let active_peers_read = self.active_peers.read();
             active_peers_read
                 .iter()
                 .filter_map(|(&peer, handle)| {
-                    if !handle.supports_peer_exchange() {
+                    if !handle.heartbeat_verified()
+                        || !handle.supports_peer_exchange()
+                    {
                         return None;
                     }
                     let _: ExchangeableSocketAddr =
@@ -640,16 +794,18 @@ impl Net {
                             peer,
                             addr,
                         )?;
-                    Some(peer)
+                    Some(ConnectionKey {
+                        addr: peer,
+                        id: handle.id,
+                    })
                 })
                 .collect()
         };
         recipients.shuffle(rng);
         recipients.truncate(ANNOUNCEMENT_FANOUT);
-        for peer in recipients {
+        for recipient in recipients {
             let msg = PeerRequest::AnnouncePeer(addr.socket_addr());
-            let _: bool =
-                self.push_internal_message(msg.into(), peer.socket_addr());
+            let _: bool = self.push_internal_message(msg.into(), recipient);
         }
     }
 
@@ -662,7 +818,7 @@ impl Net {
     where
         R: rand::CryptoRng,
     {
-        let source = {
+        let is_discovered = {
             let active_peers_read = self.active_peers.read();
             let Some(handle) = active_peers_read.get(&key.addr) else {
                 return Ok(());
@@ -670,23 +826,23 @@ impl Net {
             if handle.id != key.id {
                 return Ok(());
             }
-            match handle.direction {
+            match &handle.direction {
                 ConnectionDirection::Inbound => return Ok(()),
-                ConnectionDirection::Outbound { source } => source,
+                ConnectionDirection::Outbound { source } => match source {
+                    DialSource::Discovered => true,
+                    DialSource::Known { .. } => false,
+                },
             }
         };
         let () = self.discovery_pool.lock().mark_verified(key.addr);
-        match source {
-            DialSource::Discovered => {
-                let mut rwtxn = env.write_txn().map_err(EnvError::from)?;
-                let () = self.verified_peers.put(
-                    &mut rwtxn,
-                    key.addr,
-                    SystemTime::now(),
-                )?;
-                rwtxn.commit().map_err(RwTxnError::from)?;
-            }
-            DialSource::Known { .. } => {}
+        if is_discovered {
+            let mut rwtxn = env.write_txn().map_err(EnvError::from)?;
+            let () = self.verified_peers.put(
+                &mut rwtxn,
+                key.addr,
+                SystemTime::now(),
+            )?;
+            rwtxn.commit().map_err(RwTxnError::from)?;
         }
         let () = self.announce_peer(key.addr, rng);
         Ok(())
@@ -696,15 +852,16 @@ impl Net {
     /// Returns the number of newly inserted addresses.
     pub(in crate::net) fn add_untried_peers<R>(
         &self,
+        env: &Env<heed::WithoutTls>,
         from_peer: CanonicalSocketAddr,
         candidates: HashSet<CanonicalSocketAddr>,
         now: Instant,
         rng: &mut R,
-    ) -> usize
+    ) -> Result<usize, error::FatalError>
     where
         R: rand::CryptoRng,
     {
-        let valid: Vec<ExchangeableSocketAddr> = {
+        let candidate_addrs: Vec<ExchangeableSocketAddr> = {
             let active_peers_read = self.active_peers.read();
             candidates
                 .into_iter()
@@ -722,6 +879,23 @@ impl Net {
                 })
                 .collect()
         };
+        let valid: Vec<ExchangeableSocketAddr> = {
+            let rotxn = env.read_txn().map_err(EnvError::from)?;
+            let mut valid = Vec::with_capacity(candidate_addrs.len());
+            for exchangeable in candidate_addrs {
+                let canonical = exchangeable.addr();
+                if self
+                    .known_peers
+                    .contains_key(&rotxn, &canonical.into())
+                    .map_err(DbError::from)?
+                    || self.verified_peers.contains(&rotxn, canonical)?
+                {
+                    continue;
+                }
+                valid.push(exchangeable);
+            }
+            valid
+        };
         let mut discovery_pool = self.discovery_pool.lock();
         let mut inserted = 0;
         for addr in valid {
@@ -729,7 +903,7 @@ impl Net {
                 inserted += 1;
             }
         }
-        inserted
+        Ok(inserted)
     }
 }
 
@@ -922,7 +1096,7 @@ mod tests {
             let () = pool.record_attempt(attempted, t);
             assert!(!pool.eligible_untried(t).any(|addr| addr == attempted));
             assert!(!pool.insert_untried(source, exchangeable, t, &mut rng));
-            t += AttemptCooldown::DURATION;
+            t += AttemptCooldown::BASE_DURATION;
             assert!(pool.eligible_untried(t).any(|addr| addr == attempted));
         }
         let () = pool.record_attempt(attempted, t);
@@ -930,7 +1104,7 @@ mod tests {
         assert!(pool.insert_untried(
             source,
             exchangeable,
-            t + AttemptCooldown::DURATION,
+            t + AttemptCooldown::BASE_DURATION,
             &mut rng,
         ));
         Ok(())

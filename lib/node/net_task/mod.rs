@@ -2,7 +2,6 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    net::SocketAddr,
     sync::Arc,
 };
 
@@ -22,7 +21,7 @@ use tokio::task::JoinHandle;
 use crate::{
     archive::{self, Archive},
     mempool::{self, MemPool},
-    net::{self, Net},
+    net::{self, ConnectionKey, Net},
     node::{
         FatalErrorTx,
         error::net_task::Error,
@@ -51,19 +50,18 @@ struct NetTaskContext {
     state: State,
 }
 
-/// Message indicating a tip that is ready to reorg to, with the address of the
-/// peer connection that caused the request, if it originated from a peer.
-/// If the request originates from this node, then the socket address is
-/// None.
-/// An optional oneshot sender can be used receive the result of attempting
+/// Message indicating a tip that is ready to reorg to, with the peer connection
+/// key that caused the request, if it originated from a peer.
+/// If the request originates from this node, then the key is `None`.
+/// An optional oneshot sender can be used to receive the result of attempting
 /// to reorg to the new tip, on the corresponding oneshot receiver.
 type NewTipReadyMessage =
-    (Tip, Option<SocketAddr>, Option<oneshot::Sender<bool>>);
+    (Tip, Option<ConnectionKey>, Option<oneshot::Sender<bool>>);
 
 /// Attempt to switch to a descendant tip once a body has been stored, if all
 /// other ancestor bodies are available. Each descendant tip maps to the peers
 /// that sent that tip.
-type DescendantTips = HashMap<BlockHash, HashMap<Tip, HashSet<SocketAddr>>>;
+type DescendantTips = HashMap<BlockHash, HashMap<Tip, HashSet<ConnectionKey>>>;
 
 #[derive(Debug)]
 enum MailboxItem {
@@ -73,7 +71,7 @@ enum MailboxItem {
     // An optional oneshot sender can be used receive the result of
     // attempting to reorg to the new tip, on the corresponding oneshot
     // receiver.
-    NewTipReady(Tip, Option<SocketAddr>, Option<oneshot::Sender<bool>>),
+    NewTipReady(Tip, Option<ConnectionKey>, Option<oneshot::Sender<bool>>),
 }
 
 struct NetTask {
@@ -154,7 +152,7 @@ impl NetTask {
     fn handle_new_tip_ready(
         ctxt: &NetTaskContext,
         new_tip: Tip,
-        addr: Option<SocketAddr>,
+        key: Option<ConnectionKey>,
         resp_tx: Option<oneshot::Sender<bool>>,
     ) -> Result<(), Error> {
         let reorg_result = (|| {
@@ -208,13 +206,13 @@ impl NetTask {
             Err(err) => {
                 tracing::warn!(
                     ?new_tip,
-                    ?addr,
+                    ?key,
                     err = format!("{:#}", ErrorChain::new(&err)),
                     "rejecting invalid tip from peer"
                 );
-                if let Some(addr) = addr {
+                if let Some(key) = key {
                     let () =
-                        ctxt.net.disconnect_invalid_peer(&ctxt.env, addr)?;
+                        ctxt.net.disconnect_invalid_peer(&ctxt.env, key)?;
                 }
                 false
             }
@@ -229,7 +227,7 @@ impl NetTask {
 
     fn handle_new_transaction(
         ctxt: &NetTaskContext,
-        addr: SocketAddr,
+        key: ConnectionKey,
         mut new_tx: AuthorizedTransaction,
     ) -> Result<(), Error> {
         let mut rwtxn = ctxt.env.write_txn().map_err(EnvError::from)?;
@@ -245,7 +243,7 @@ impl NetTask {
             Err(mempool::Error::UtxoDoubleSpent) => {
                 tracing::debug!(
                     txid = %new_tx.transaction.txid(),
-                    %addr,
+                    %key,
                     "ignoring transaction that conflicts with the mempool"
                 );
                 return Ok(());
@@ -254,7 +252,7 @@ impl NetTask {
         }
         rwtxn.commit().map_err(RwTxnError::from)?;
         // broadcast
-        let () = ctxt.net.push_tx(HashSet::from_iter([addr]), &new_tx);
+        let () = ctxt.net.push_tx(HashSet::from_iter([key.addr()]), &new_tx);
         Ok(())
     }
 
@@ -266,22 +264,22 @@ impl NetTask {
     ) -> Result<(), Error> {
         tracing::trace!(?event, "mailbox item: received net event");
         match event {
-            net::Event::NewTipReady { addr, tip } => {
+            net::Event::NewTipReady { key, tip } => {
                 tracing::debug!(
                     ?tip,
-                    %addr,
+                    %key,
                     "mailbox item: received NewTipReady from peer, sending on channel"
                 );
                 new_tip_ready_tx
-                    .unbounded_send((tip, Some(addr), None))
+                    .unbounded_send((tip, Some(key), None))
                     .map_err(|err| {
                         Error::SendNewTipReady(err.into_send_error())
                     })?;
             }
-            net::Event::NewTransaction { addr, tx } => {
-                let () = Self::handle_new_transaction(ctxt, addr, *tx)?;
+            net::Event::NewTransaction { key, tx } => {
+                let () = Self::handle_new_transaction(ctxt, key, *tx)?;
             }
-            net::Event::Response { addr, inner } => {
+            net::Event::Response { key, inner } => {
                 let (resp, req) = *inner;
                 tracing::trace!(
                     resp = format!("{resp:#?}"),
@@ -292,7 +290,7 @@ impl NetTask {
                     ctxt,
                     descendant_tips,
                     new_tip_ready_tx,
-                    addr,
+                    key,
                     resp,
                     req,
                 )?;

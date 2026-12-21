@@ -755,16 +755,22 @@ where
         Ok(())
     }
 
+    pub async fn resolve_peer_address<S>(
+        &self,
+        peer_addr: PeerAddress<S>,
+    ) -> Result<ResolvedPeerAddress<S>, crate::net::error::ResolvePeerAddress>
+    where
+        S: std::fmt::Display,
+        for<'a> &'a S: hickory_resolver::proto::rr::IntoName,
+    {
+        self.net.resolve_peer_address(peer_addr).await
+    }
+
     pub fn connect_peer(&self, addr: ResolvedPeerAddress) -> Result<(), Error> {
         let peer_addr = addr.as_peer_address().to_owned();
-        let rwtxn = self.env.write_txn().map_err(EnvError::from)?;
-        let () = self
-            .net
-            .connect_peer(rwtxn, self.env.clone(), addr)
-            .map_err(|source| crate::net::Error::ConnectPeer {
-                peer_addr,
-                source,
-            })?;
+        let () = self.net.connect_peer(self.env.clone(), addr).map_err(
+            |source| crate::net::Error::ConnectPeer { peer_addr, source },
+        )?;
         Ok(())
     }
 
@@ -773,10 +779,7 @@ where
     }
 
     pub fn forget_peer(&self, addr: &PeerAddress) -> Result<bool, Error> {
-        let mut rwtxn = self.env.write_txn().map_err(EnvError::from)?;
-        let res = self.net.forget_peer(&mut rwtxn, addr)?;
-        rwtxn.commit().map_err(RwTxnError::from)?;
-        Ok(res)
+        Ok(self.net.forget_peer(&self.env, addr)?)
     }
 
     pub fn get_active_peers(&self) -> Vec<Peer> {

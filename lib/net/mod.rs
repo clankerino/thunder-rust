@@ -43,7 +43,8 @@ mod peer_exchange;
 
 pub use addr::resolve_peer_address;
 pub(in crate::net) use addr::{
-    CanonicalSocketAddr, IpFamilies, canonical_peer_addr,
+    CanonicalPeerAddress, CanonicalSocketAddr, IpFamilies,
+    resolve_peer_address_for_families,
 };
 use driver::DriverCommand;
 pub use driver::{Driver, Event};
@@ -52,11 +53,11 @@ pub use endpoint::make_server_endpoint;
 pub use error::Error;
 use peer::{
     ActivePeers, Connection, ConnectionContext as PeerConnectionCtxt,
-    ConnectionDirection, ConnectionHandle as PeerConnectionHandle,
-    ConnectionKey, DialAttempt, DialSource,
+    ConnectionDirection, ConnectionHandle as PeerConnectionHandle, DialAttempt,
+    DialSource,
 };
 pub use peer::{
-    ConnectionError as PeerConnectionError,
+    ConnectionError as PeerConnectionError, ConnectionKey,
     InternalMessage as PeerConnectionMessage, MIN_PEER_VERSION, PeerStateId,
     Request as PeerRequest, ResponseMessage as PeerResponse,
     message as peer_message,
@@ -132,39 +133,64 @@ const fn seed_peer_addrs(
     }
 }
 
+fn migrate_known_peers_to_canonical(
+    env: &Env<heed::WithoutTls>,
+    rwtxn: &mut RwTxn,
+) -> Result<(), Error> {
+    let Some(old_known_peers) = DatabaseUnique::<
+        SerdeBincode<PeerAddress>,
+        Unit,
+    >::open(env, rwtxn, "known_peers")?
+    else {
+        return Ok(());
+    };
+    let non_canonical: Vec<PeerAddress> = old_known_peers
+        .iter_keys(rwtxn)?
+        .filter(|addr: &PeerAddress| {
+            let canonical = CanonicalPeerAddress::new(addr.clone());
+            Ok(canonical.as_peer_address() != addr)
+        })
+        .collect()?;
+    for addr in &non_canonical {
+        let _: bool = old_known_peers.delete(rwtxn, addr)?;
+        let canonical = CanonicalPeerAddress::new(addr.clone());
+        old_known_peers.put(rwtxn, canonical.as_peer_address(), &())?;
+    }
+    if !non_canonical.is_empty() {
+        tracing::info!(
+            migrated = non_canonical.len(),
+            "migrated known_peers DB to canonical peer addresses"
+        );
+    }
+    Ok(())
+}
+
 fn open_or_create_known_peers(
     env: &Env<heed::WithoutTls>,
     rwtxn: &mut RwTxn,
     network: Network,
     add_peers: HashSet<PeerAddress>,
-) -> Result<DatabaseUnique<SerdeBincode<PeerAddress>, Unit>, Error> {
+    migrate_to_canonical: bool,
+) -> Result<DatabaseUnique<SerdeBincode<CanonicalPeerAddress>, Unit>, Error> {
+    if migrate_to_canonical {
+        let () = migrate_known_peers_to_canonical(env, rwtxn)?;
+    }
     let known_peers = match DatabaseUnique::open(env, rwtxn, "known_peers")? {
-        Some(known_peers) => {
-            let non_canonical: Vec<PeerAddress> = known_peers
-                .iter_keys(rwtxn)?
-                .filter(|addr: &PeerAddress| {
-                    Ok(canonical_peer_addr(addr.clone()) != *addr)
-                })
-                .collect()?;
-            for addr in non_canonical {
-                let _: bool = known_peers.delete(rwtxn, &addr)?;
-                known_peers.put(rwtxn, &canonical_peer_addr(addr), &())?;
-            }
-            known_peers
-        }
+        Some(known_peers) => known_peers,
         None => {
             let known_peers =
                 DatabaseUnique::create(env, rwtxn, "known_peers")?;
             for seed_peer_addr in seed_peer_addrs(network) {
-                let seed_peer_addr =
-                    canonical_peer_addr(PeerAddress::to_owned(seed_peer_addr));
+                let seed_peer_addr = CanonicalPeerAddress::new(
+                    PeerAddress::to_owned(seed_peer_addr),
+                );
                 known_peers.put(rwtxn, &seed_peer_addr, &())?;
             }
             known_peers
         }
     };
     for peer in add_peers {
-        let peer = canonical_peer_addr(peer);
+        let peer = CanonicalPeerAddress::new(peer);
         known_peers.put(rwtxn, &peer, &())?;
     }
     Ok(known_peers)
@@ -172,6 +198,8 @@ fn open_or_create_known_peers(
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(in crate::net) enum DialOutcome {
+    ConcurrentDialLimitReached,
+    DuplicateNetGroup,
     OutboundSlotsFull,
     Started,
 }
@@ -203,7 +231,7 @@ pub struct Net {
     // None indicates that the stream has ended
     peer_info_tx: mpsc::UnboundedSender<(ConnectionKey, Option<peer::Info>)>,
     discovery_pool: Arc<Mutex<DiscoveryPool>>,
-    known_peers: DatabaseUnique<SerdeBincode<PeerAddress>, Unit>,
+    known_peers: DatabaseUnique<SerdeBincode<CanonicalPeerAddress>, Unit>,
     verified_peers: VerifiedPeers,
     _version: DatabaseUnique<UnitKey, SerdeBincode<Version>>,
 }
@@ -285,31 +313,68 @@ impl Net {
         true
     }
 
-    /// Disconnect a peer that sent invalid data, forgetting it if it was
-    /// discovered via peer exchange and refilling its outbound slot.
+    pub(in crate::net) fn promote_active_peer_to_known(
+        &self,
+        addr: CanonicalSocketAddr,
+        peer_addr: CanonicalPeerAddress,
+    ) {
+        if let Some(handle) = self.active_peers.write().get_mut(&addr) {
+            match &mut handle.direction {
+                ConnectionDirection::Inbound => {}
+                ConnectionDirection::Outbound { source } => match source {
+                    DialSource::Discovered => {
+                        *source = DialSource::Known {
+                            attempt: DialAttempt::Initial,
+                            peer_addr,
+                        };
+                    }
+                    DialSource::Known { .. } => {}
+                },
+            }
+        }
+    }
+
+    pub(in crate::net) fn remove_invalid_peer(
+        &self,
+        env: &Env<heed::WithoutTls>,
+        key: ConnectionKey,
+    ) -> Result<Option<(CanonicalPeerAddress, bool)>, error::FatalError> {
+        let Some(handle) = self.remove_active_peer_if(key) else {
+            return Ok(None);
+        };
+        let was_outbound = handle.is_outbound();
+        let peer_addr = match &handle.direction {
+            ConnectionDirection::Inbound
+            | ConnectionDirection::Outbound {
+                source: DialSource::Discovered,
+            } => CanonicalPeerAddress::from(key.addr),
+            ConnectionDirection::Outbound {
+                source: DialSource::Known { peer_addr, .. },
+            } => peer_addr.clone(),
+        };
+        drop(handle);
+        tracing::info!(%key, "disconnected invalid peer");
+        let () = self.forget_discovered_peer(env, key.addr)?;
+        Ok(Some((peer_addr, was_outbound)))
+    }
+
+    /// Disconnect a peer that sent invalid data, evicting it from discovered
+    /// peer stores and refilling its outbound slot if applicable.
     pub fn disconnect_invalid_peer(
         &self,
         env: &Env<heed::WithoutTls>,
-        addr: SocketAddr,
+        key: ConnectionKey,
     ) -> Result<(), error::FatalError> {
-        let addr = CanonicalSocketAddr::new(addr);
-        let removed = {
-            let mut active_peers_write = self.active_peers.write();
-            active_peers_write.remove(&addr)
-        };
-        let Some(handle) = removed else {
+        let Some((peer_addr, was_outbound)) =
+            self.remove_invalid_peer(env, key)?
+        else {
             return Ok(());
         };
-        let is_discovered_outbound = handle.is_discovered_outbound();
-        let was_outbound = handle.is_outbound();
-        drop(handle);
-        tracing::info!(%addr, "disconnected invalid peer");
-        if is_discovered_outbound {
-            let () = self.forget_discovered_peer(env, addr)?;
-        }
-        let _send_err: Result<(), _> = self
-            .driver_cmd_tx
-            .unbounded_send(DriverCommand::Rejected { addr, was_outbound });
+        let _send_err: Result<(), _> =
+            self.driver_cmd_tx.unbounded_send(DriverCommand::Rejected {
+                peer_addr,
+                was_outbound,
+            });
         Ok(())
     }
 
@@ -433,10 +498,11 @@ impl Net {
         resolved_addr: ResolvedPeerAddress,
         attempt: DialAttempt,
     ) -> Result<(), error::DialPeer> {
+        let peer_addr = CanonicalPeerAddress::from_resolved(&resolved_addr);
         let _addr: CanonicalSocketAddr = self.start_outbound_connection(
             env,
             resolved_addr,
-            DialSource::Known { attempt },
+            DialSource::Known { attempt, peer_addr },
         )?;
         Ok(())
     }
@@ -454,10 +520,16 @@ impl Net {
                 &active_peers_read,
                 reserved_outbound_slots,
             ) == 0
-                || Self::connecting_discovered_dials(&active_peers_read)
-                    >= MAX_CONCURRENT_DISCOVERED_DIALS
             {
                 return Ok(DialOutcome::OutboundSlotsFull);
+            }
+            if Self::connecting_discovered_dials(&active_peers_read)
+                >= MAX_CONCURRENT_DISCOVERED_DIALS
+            {
+                return Ok(DialOutcome::ConcurrentDialLimitReached);
+            }
+            if Self::has_outbound_netgroup(&active_peers_read, addr) {
+                return Ok(DialOutcome::DuplicateNetGroup);
             }
         }
         match self.start_outbound_connection(
@@ -488,40 +560,78 @@ impl Net {
                             .lock()
                             .reject_untried(addr, now);
                     }
-                    error::DialPeer::Endpoint(_) => {}
+                    error::DialPeer::CidsExhausted
+                    | error::DialPeer::Endpoint(_) => {}
                 }
                 Err(err)
             }
         }
     }
 
+    pub async fn resolve_peer_address<S>(
+        &self,
+        peer_addr: PeerAddress<S>,
+    ) -> Result<ResolvedPeerAddress<S>, error::ResolvePeerAddress>
+    where
+        S: std::fmt::Display,
+        for<'a> &'a S: hickory_resolver::proto::rr::IntoName,
+    {
+        resolve_peer_address_for_families(
+            &self.dns_resolver,
+            self.ip_families,
+            peer_addr,
+        )
+        .await
+    }
+
     pub fn connect_peer(
         &self,
-        mut rwtxn: RwTxn,
         env: Env<heed::WithoutTls>,
         resolved_addr: ResolvedPeerAddress,
     ) -> Result<(), error::ConnectPeer> {
-        let peer_addr =
-            canonical_peer_addr(resolved_addr.as_peer_address().to_owned());
-        self.known_peers.put(&mut rwtxn, &peer_addr, &())?;
-        rwtxn.commit()?;
-        let () =
-            self.dial_known_peer(env, resolved_addr, DialAttempt::Initial)?;
-        Ok(())
+        let peer_addr = CanonicalPeerAddress::from_resolved(&resolved_addr);
+        {
+            let mut rwtxn = env.write_txn()?;
+            self.known_peers.put(&mut rwtxn, &peer_addr, &())?;
+            rwtxn.commit()?;
+        }
+        let _send_err: Result<(), _> = self
+            .driver_cmd_tx
+            .unbounded_send(DriverCommand::Connected(peer_addr.clone()));
+        match self.dial_known_peer(env, resolved_addr, DialAttempt::Initial) {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                if let error::DialPeer::AlreadyConnected(
+                    error::AlreadyConnected(existing),
+                ) = &err
+                {
+                    let () = self.promote_active_peer_to_known(
+                        CanonicalSocketAddr::new(*existing),
+                        peer_addr,
+                    );
+                }
+                Err(err.into())
+            }
+        }
     }
 
     /// Delete peer from known_peers DB.
     /// Connections to the peer are not terminated.
     pub fn forget_peer(
         &self,
-        rwtxn: &mut RwTxn,
+        env: &Env<heed::WithoutTls>,
         peer_address: &PeerAddress,
     ) -> Result<bool, Error> {
-        let peer_address = canonical_peer_addr(peer_address.clone());
-        let known = self
-            .known_peers
-            .delete(rwtxn, &peer_address)
-            .map_err(DbError::from)?;
+        let peer_address = CanonicalPeerAddress::new(peer_address.clone());
+        let known = {
+            let mut rwtxn = env.write_txn()?;
+            let known = self
+                .known_peers
+                .delete(&mut rwtxn, &peer_address)
+                .map_err(DbError::from)?;
+            rwtxn.commit()?;
+            known
+        };
         let _send_err: Result<(), _> = self
             .driver_cmd_tx
             .unbounded_send(DriverCommand::Forgotten(peer_address));
@@ -550,18 +660,21 @@ impl Net {
             server.local_addr().map_err(Error::Quinn)?,
         );
         let active_peers = Arc::new(RwLock::new(HashMap::new()));
+        const MIN_COMPATIBLE_DB_VERSION: Version = Version {
+            major: 0,
+            minor: 17,
+            patch: 6,
+        };
+        const CANONICAL_KNOWN_PEERS_DB_VERSION: Version = Version {
+            major: 0,
+            minor: 19,
+            patch: 5,
+        };
         let mut rwtxn = env.write_txn()?;
-        let known_peers =
-            open_or_create_known_peers(env, &mut rwtxn, network, add_peers)?;
         let version = DatabaseUnique::create(env, &mut rwtxn, "net_version")?;
-        if let Some(db_version) = version.try_get(&rwtxn, &())?
-            && (db_version
-                < (Version {
-                    major: 0,
-                    minor: 17,
-                    patch: 6,
-                })
-                || db_version > *VERSION)
+        let db_version = version.try_get(&rwtxn, &())?;
+        if let Some(db_version) = db_version
+            && (db_version < MIN_COMPATIBLE_DB_VERSION || db_version > *VERSION)
         {
             // types for `known_peers` db changed in v0.17.6
             return Err(Error::IncompatibleVersion {
@@ -569,8 +682,17 @@ impl Net {
                 db_path: env.path().to_path_buf(),
             });
         }
-        version.put(&mut rwtxn, &(), &*VERSION)?;
+        let migrate_to_canonical =
+            db_version.is_none_or(|v| v < CANONICAL_KNOWN_PEERS_DB_VERSION);
+        let known_peers = open_or_create_known_peers(
+            env,
+            &mut rwtxn,
+            network,
+            add_peers,
+            migrate_to_canonical,
+        )?;
         let verified_peers = VerifiedPeers::create(env, &mut rwtxn)?;
+        version.put(&mut rwtxn, &(), &*VERSION)?;
         rwtxn.commit().map_err(RwTxnError::from)?;
         let magic_bytes = magic_bytes_override
             .unwrap_or_else(|| peer_message::magic_bytes(network));
@@ -692,17 +814,19 @@ impl Net {
         Ok(Some(key.addr.socket_addr()))
     }
 
-    /// Attempt to push an internal message to the specified peer
-    /// Returns `true` if successful
+    /// Attempt to push an internal message to the specified peer connection.
+    /// Returns `true` if successful.
     pub fn push_internal_message(
         &self,
         message: PeerConnectionMessage,
-        addr: SocketAddr,
+        key: ConnectionKey,
     ) -> bool {
-        let addr = CanonicalSocketAddr::new(addr);
         let active_peers_read = self.active_peers.read();
-        let Some(peer_connection_handle) = active_peers_read.get(&addr) else {
-            let err = Error::MissingPeerConnection(addr.socket_addr());
+        let Some(peer_connection_handle) = active_peers_read
+            .get(&key.addr)
+            .filter(|handle| handle.id == key.id)
+        else {
+            let err = Error::MissingPeerConnection(key.addr());
             tracing::warn!("{:#}", ErrorChain::new(&err));
             return false;
         };
@@ -713,7 +837,7 @@ impl Net {
         {
             let message = send_err.into_inner();
             tracing::warn!(
-                "Failed to push internal message to peer connection {addr}: {message:?}"
+                "Failed to push internal message to peer connection {key}: {message:?}"
             );
             return false;
         }

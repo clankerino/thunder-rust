@@ -48,7 +48,7 @@ pub mod node {
         async fn connect_peer(&self, addr: PeerAddress) -> RpcResult<()>;
 
         /// Disconnect an active peer connection without modifying `known_peers`
-        /// or `verified_peers`.
+        /// or `verified_peers`. Returns `true` if a connection was terminated.
         #[method(name = "disconnect_peer")]
         async fn disconnect_peer(
             &self,
@@ -56,7 +56,7 @@ pub mod node {
                 PartialSchema = "schema::SocketAddr"
             ))]
             addr: SocketAddr,
-        ) -> RpcResult<()>;
+        ) -> RpcResult<bool>;
 
         /// Delete peer from known_peers DB.
         /// Connections to the peer are not terminated.

@@ -15,12 +15,12 @@ use tokio_stream::StreamNotifyClose;
 
 use crate::{
     net::{
-        CanonicalSocketAddr, ConnectionKey, MAX_CONCURRENT_HANDSHAKES, Net,
-        PeerRequest, PeerResponse,
+        CanonicalPeerAddress, CanonicalSocketAddr, ConnectionKey,
+        MAX_CONCURRENT_HANDSHAKES, Net, PeerRequest, PeerResponse,
         dialer::{Dialer, DialerEvent},
         error, peer,
     },
-    types::{AuthorizedTransaction, Tip, net::PeerAddress},
+    types::{AuthorizedTransaction, Tip},
     util::ErrorChain,
 };
 
@@ -28,15 +28,15 @@ use crate::{
 #[derive(Debug)]
 pub enum Event {
     NewTipReady {
-        addr: SocketAddr,
+        key: ConnectionKey,
         tip: Tip,
     },
     NewTransaction {
-        addr: SocketAddr,
+        key: ConnectionKey,
         tx: Box<AuthorizedTransaction>,
     },
     Response {
-        addr: SocketAddr,
+        key: ConnectionKey,
         inner: Box<(PeerResponse, PeerRequest)>,
     },
 }
@@ -44,12 +44,13 @@ pub enum Event {
 /// Internal commands sent from [`Net`] methods to [`Driver`].
 #[derive(Debug)]
 pub(in crate::net) enum DriverCommand {
+    Connected(CanonicalPeerAddress),
     Disconnected {
         was_outbound: bool,
     },
-    Forgotten(PeerAddress),
+    Forgotten(CanonicalPeerAddress),
     Rejected {
-        addr: CanonicalSocketAddr,
+        peer_addr: CanonicalPeerAddress,
         was_outbound: bool,
     },
 }
@@ -141,10 +142,13 @@ impl DriverState {
                     ?response,
                     "Invalid peer-exchange response from peer"
                 );
-                let () = self.net.disconnect_invalid_peer(
-                    &self.env,
-                    key.addr.socket_addr(),
-                )?;
+                if let Some((peer_addr, was_outbound)) =
+                    self.net.remove_invalid_peer(&self.env, key)?
+                {
+                    let () = self
+                        .dialer
+                        .on_peer_rejected(peer_addr, was_outbound)?;
+                }
                 Ok(None)
             }
             (
@@ -158,7 +162,7 @@ impl DriverState {
                 | PeerResponse::TransactionAccepted(_)
                 | PeerResponse::TransactionRejected(_)),
             ) => Ok(Some(Event::Response {
-                addr: key.addr.socket_addr(),
+                key,
                 inner: Box::new((response, request)),
             })),
         }
@@ -187,17 +191,14 @@ impl DriverState {
                 if !self.net.has_active_connection(key) {
                     return Ok(None);
                 }
-                Ok(Some(Event::NewTipReady {
-                    addr: key.addr.socket_addr(),
-                    tip,
-                }))
+                Ok(Some(Event::NewTipReady { key, tip }))
             }
             peer::Info::NewTransaction(tx) => {
                 if !self.net.has_active_connection(key) {
                     return Ok(None);
                 }
                 Ok(Some(Event::NewTransaction {
-                    addr: key.addr.socket_addr(),
+                    key,
                     tx: Box::new(tx),
                 }))
             }
@@ -245,6 +246,9 @@ impl DriverState {
             }
             DriverItem::Command(cmd) => {
                 match cmd {
+                    DriverCommand::Connected(peer_addr) => {
+                        let () = self.dialer.on_peer_connected(peer_addr);
+                    }
                     DriverCommand::Disconnected { was_outbound } => {
                         let () =
                             self.dialer.on_peer_disconnected(was_outbound)?;
@@ -252,9 +256,13 @@ impl DriverState {
                     DriverCommand::Forgotten(peer_addr) => {
                         let () = self.dialer.on_peer_forgotten(peer_addr);
                     }
-                    DriverCommand::Rejected { addr, was_outbound } => {
-                        let () =
-                            self.dialer.on_peer_rejected(addr, was_outbound)?;
+                    DriverCommand::Rejected {
+                        peer_addr,
+                        was_outbound,
+                    } => {
+                        let () = self
+                            .dialer
+                            .on_peer_rejected(peer_addr, was_outbound)?;
                     }
                 }
                 Ok(None)

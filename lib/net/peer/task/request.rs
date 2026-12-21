@@ -21,20 +21,22 @@ use crate::{
             mailbox::ForwardResponseItem,
             message::{self, GetPeersRequest, RequestMessage, ResponseMessage},
             request_queue,
-            task::{DirectionalTaskState, TaskRunner, check_peer_version},
+            task::{
+                DirectionalTaskState, InboundGetPeersState, TaskRunner,
+                check_peer_version,
+            },
         },
         peer_exchange::select_peers,
     },
     types::{AuthorizedTransaction, Block, BlockHash, Header},
 };
 
-fn upgrade_peer_exchange_status(
+fn enable_peer_exchange(
     status: &AtomicStatus,
-    new_status: ConnectionStatus,
     is_outbound: bool,
     request_queue: &request_queue::Sender,
 ) -> Result<(), error::request_queue::SendRequest> {
-    let prev = status.upgrade(new_status);
+    let prev = status.upgrade(ConnectionStatus::ConnectedPeerExchange);
     if !prev.supports_peer_exchange() && is_outbound {
         let _: bool = request_queue.send_request(Request::AnnounceListening)?;
         let _: bool = request_queue.send_request(GetPeersRequest.into())?;
@@ -155,6 +157,11 @@ impl TaskRunner {
         let is_outbound = self.is_outbound();
         let ctxt = Arc::clone(&self.ctxt);
         let heartbeat_verified = Arc::clone(&self.heartbeat_verified);
+        let heartbeat_verified_tx = if is_first_heartbeat {
+            self.heartbeat_verified_tx.take()
+        } else {
+            None
+        };
         let info_tx = self.info_tx.clone();
         let request_queue = self.mailbox_tx.request_tx.clone();
         let status = Arc::clone(&self.status);
@@ -168,15 +175,17 @@ impl TaskRunner {
                     &new_peer_state,
                 )?;
                 if new_peer_state.version >= MIN_PEER_EXCHANGE_VERSION {
-                    let () = upgrade_peer_exchange_status(
+                    let () = enable_peer_exchange(
                         &status,
-                        ConnectionStatus::ConnectedPeerExchange,
                         is_outbound,
                         &request_queue,
                     )?;
                 }
                 if is_first_heartbeat {
                     heartbeat_verified.store(true, atomic::Ordering::Release);
+                    if let Some(tx) = heartbeat_verified_tx {
+                        let _send_err: Result<(), ()> = tx.send(());
+                    }
                     info_tx
                         .unbounded_send(Info::HeartbeatVerified)
                         .map_err(|_| blocking_task::TaskError::SendInfo)?;
@@ -184,6 +193,46 @@ impl TaskRunner {
                 Ok(())
             }))
             .map_err(|_| Error::SendBlockingTask)
+    }
+
+    pub(in crate::net::peer::task) async fn handle_heartbeat_verified(
+        &mut self,
+    ) -> Result<(), Error> {
+        let pending_response_tx = match &mut self.state.directional_state {
+            DirectionalTaskState::Inbound {
+                get_peers,
+                pending_announce_listening,
+                pending_peer_exchange,
+            } => {
+                if *pending_announce_listening {
+                    *pending_announce_listening = false;
+                    let _prev: ConnectionStatus = self
+                        .status
+                        .upgrade(ConnectionStatus::ConnectedPeerListening);
+                } else if *pending_peer_exchange {
+                    *pending_peer_exchange = false;
+                    let _prev: ConnectionStatus = self
+                        .status
+                        .upgrade(ConnectionStatus::ConnectedPeerExchange);
+                }
+                match std::mem::replace(get_peers, InboundGetPeersState::Served)
+                {
+                    InboundGetPeersState::PendingVerification(response_tx) => {
+                        Some(response_tx)
+                    }
+                    state @ (InboundGetPeersState::NotRequested
+                    | InboundGetPeersState::Served) => {
+                        *get_peers = state;
+                        None
+                    }
+                }
+            }
+            DirectionalTaskState::Outbound => None,
+        };
+        if let Some(response_tx) = pending_response_tx {
+            let () = self.handle_get_peers(response_tx).await?;
+        }
+        Ok(())
     }
 
     async fn handle_push_tx(
@@ -246,23 +295,49 @@ impl TaskRunner {
                 self.handle_heartbeat(heartbeat.0)
             }
             RequestMessage::Request(Request::AnnounceListening) => {
-                let () = upgrade_peer_exchange_status(
-                    &self.status,
-                    ConnectionStatus::ConnectedPeerListening,
-                    self.is_outbound(),
-                    &self.mailbox_tx.request_tx,
-                )?;
+                let verified =
+                    self.heartbeat_verified.load(atomic::Ordering::Acquire);
+                match &mut self.state.directional_state {
+                    DirectionalTaskState::Inbound {
+                        pending_announce_listening,
+                        ..
+                    } => {
+                        if verified {
+                            let _prev: ConnectionStatus = self.status.upgrade(
+                                ConnectionStatus::ConnectedPeerListening,
+                            );
+                        } else {
+                            *pending_announce_listening = true;
+                        }
+                    }
+                    DirectionalTaskState::Outbound => {
+                        tracing::debug!(
+                            "ignoring AnnounceListening on outbound connection"
+                        );
+                    }
+                }
                 Ok(())
             }
             RequestMessage::Request(Request::AnnouncePeer(addr)) => {
-                let () = upgrade_peer_exchange_status(
-                    &self.status,
-                    ConnectionStatus::ConnectedPeerExchange,
-                    self.is_outbound(),
-                    &self.mailbox_tx.request_tx,
-                )?;
+                let verified =
+                    self.heartbeat_verified.load(atomic::Ordering::Acquire);
+                match &mut self.state.directional_state {
+                    DirectionalTaskState::Inbound {
+                        pending_peer_exchange,
+                        ..
+                    } => {
+                        if verified {
+                            let _prev: ConnectionStatus = self.status.upgrade(
+                                ConnectionStatus::ConnectedPeerExchange,
+                            );
+                        } else {
+                            *pending_peer_exchange = true;
+                        }
+                    }
+                    DirectionalTaskState::Outbound => {}
+                }
                 let addr = CanonicalSocketAddr::new(addr);
-                if self.heartbeat_verified.load(atomic::Ordering::Acquire)
+                if verified
                     && self
                         .state
                         .incoming_announcement_limiter
@@ -294,23 +369,42 @@ impl TaskRunner {
                 Ok(())
             }
             RequestMessage::Request(Request::GetPeers(_)) => {
-                let () = upgrade_peer_exchange_status(
-                    &self.status,
-                    ConnectionStatus::ConnectedPeerExchange,
-                    self.is_outbound(),
-                    &self.mailbox_tx.request_tx,
-                )?;
+                let verified =
+                    self.heartbeat_verified.load(atomic::Ordering::Acquire);
                 match &mut self.state.directional_state {
                     DirectionalTaskState::Inbound {
-                        can_serve_get_peers: can_serve @ true,
-                    } => {
-                        *can_serve = false;
-                        self.handle_get_peers(response_tx).await
-                    }
-                    DirectionalTaskState::Inbound {
-                        can_serve_get_peers: false,
-                    }
-                    | DirectionalTaskState::Outbound => {
+                        get_peers,
+                        pending_peer_exchange,
+                        ..
+                    } => match get_peers {
+                        InboundGetPeersState::NotRequested => {
+                            if verified {
+                                let _prev: ConnectionStatus =
+                                    self.status.upgrade(
+                                        ConnectionStatus::ConnectedPeerExchange,
+                                    );
+                                *get_peers = InboundGetPeersState::Served;
+                                self.handle_get_peers(response_tx).await
+                            } else {
+                                *pending_peer_exchange = true;
+                                *get_peers =
+                                    InboundGetPeersState::PendingVerification(
+                                        response_tx,
+                                    );
+                                Ok(())
+                            }
+                        }
+                        InboundGetPeersState::PendingVerification(_)
+                        | InboundGetPeersState::Served => {
+                            // Dropping response_tx closes the stream so the
+                            // requester sees EOF.
+                            tracing::debug!(
+                                "ignoring unexpected GetPeers request"
+                            );
+                            Ok(())
+                        }
+                    },
+                    DirectionalTaskState::Outbound => {
                         // Dropping response_tx closes the stream so the
                         // requester sees EOF.
                         tracing::debug!("ignoring unexpected GetPeers request");
